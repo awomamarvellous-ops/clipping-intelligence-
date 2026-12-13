@@ -1,0 +1,370 @@
+"""Cinematic Telegram screens. Pure functions: each returns (html_text, inline_keyboard).
+No network, no database: that keeps them easy to test and easy to restyle in one place.
+
+Callback data map (all <= 64 bytes):
+  m home | pl:<page> projects | pn new project | p:<pid> open project | pv:<pid>:<page> videos
+  av:<pid> add videos | v:<vid> video | tx:<vid> add transcript | tf:<vid> attach pending file
+  am:<pid> analyse menu | an:<vid> analyse | aa:<pid> analyse all ready | j:<jid> job status | jr:<jid> report
+  h:<page> history | st settings | sn toggle notify | sl:<s|m|l> clip length
+  us / uc unlink ask / confirm | hp help | x cancel | noop"""
+from html import escape
+
+RULE = "▬" * 15
+BRAND = "🎬 <b>C L I P   I N T E L L I G E N C E</b>"
+PAGE = 6
+STEPS = ["received", "validating", "waiting_for_transcript", "queued", "analysing", "completed"]
+STATUS = {
+    "received": ("🎞", "Received", "Slated"),
+    "validating": ("🔍", "Validating", "Checking the reel"),
+    "waiting_for_transcript": ("📝", "Waiting for transcript", "Waiting on the script"),
+    "queued": ("⏳", "Queued", "Next in the can"),
+    "analysing": ("🎬", "Analysing", "Rolling"),
+    "completed": ("✅", "Completed", "That’s a wrap"),
+    "failed": ("⚠️", "Failed", "Cut — something went wrong"),
+}
+LENGTHS = {"s": ("Short", "15–30s"), "m": ("Medium", "30–60s"), "l": ("Long", "60–90s")}
+
+
+def e(s):
+    return escape(str(s if s is not None else ""), quote=False)
+
+
+def short(s, n=44):
+    s = str(s or "")
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def B(text, data):
+    return {"text": text, "callback_data": data}
+
+
+def U(text, url):
+    return {"text": text, "url": url}
+
+
+def tc(sec):
+    """Seconds -> 00:18:42.300"""
+    ms = round(float(sec) * 1000)
+    h, ms = divmod(ms, 3_600_000)
+    m, ms = divmod(ms, 60_000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
+
+
+def strip(status):
+    if status == "failed":
+        return "▱▱▱▱▱▱ ✖"
+    n = STEPS.index(status) + 1 if status in STEPS else 0
+    return "▰" * n + "▱" * (6 - n)
+
+
+def status_line(status):
+    icon, plain, cine = STATUS.get(status, ("•", status, ""))
+    return f"{icon} <b>{plain.upper()}</b> · <i>{cine}</i>"
+
+
+def head(title):
+    return f"{BRAND}\n{RULE}\n{title}\n"
+
+
+def title_of(v):
+    return v.get("title") or "Untitled video"
+
+
+def nav(*extra, back=None):
+    row = [B("◀ Back", back)] if back else []
+    return [*([extra] if extra else []), row + [B("🏠 Home", "m")]]
+
+
+def pager(page, total, prefix):
+    pages = max(1, -(-total // PAGE))
+    if pages == 1:
+        return []
+    return [[B("◀" if page > 0 else "·", f"{prefix}:{page - 1}" if page > 0 else "noop"),
+             B(f"{page + 1} / {pages}", "noop"),
+             B("▶" if page < pages - 1 else "·", f"{prefix}:{page + 1}" if page < pages - 1 else "noop")]]
+
+
+def chunk(items, page):
+    page = max(0, min(page, max(0, (len(items) - 1) // PAGE)))
+    return items[page * PAGE : (page + 1) * PAGE], page
+
+
+# ---------- entry ----------
+def welcome(deep_link_hint=""):
+    t = (head("<i>Every great edit starts with the right moment.</i>")
+         + "\nI find the moments worth clipping in long-form video, with exact timestamps, "
+           "so you can cut the final story yourself.\n\n"
+           "🔐 <b>First, link your account</b>\n"
+           "1. Sign in on the website\n2. Tap <b>Link Telegram</b> on the dashboard\n"
+           "3. Come back here and tap the link it gives you\n\n"
+           "<i>Or send</i> <code>/link YOURCODE</code>")
+    return t, [[B("❓ How it works", "hp")]]
+
+
+def linked_ok():
+    return head("🔗 <b>ACCOUNT LINKED</b>\n<i>Lights up. We’re ready to roll.</i>") + "\nYour projects and results now sync with the website.", None
+
+
+def home(stats, active, web_url=""):
+    lines = [f"🎞 {stats['projects']} projects  ·  🎥 {stats['videos']} reels  ·  📊 {stats['reports']} reports"]
+    lines.append(f"🎯 Active project: <b>{e(short(active['name']))}</b>" if active
+                 else "🎯 No active project yet — create one or just paste a YouTube link")
+    t = head("<i>Find the moment. Cut the story.</i>") + "\n" + "\n".join(lines) + \
+        "\n\n<i>Tip: paste any YouTube link and I’ll add it to your active project.</i>"
+    rows = [[B("🎞 Projects", "pl:0"), B("➕ New project", "pn")],
+            [B("🔗 Add videos", f"av:{active['id']}") if active else B("🔗 Add videos", "pl:0"),
+             B("🎬 Analyse", f"am:{active['id']}") if active else B("🎬 Analyse", "pl:0")],
+            [B("🗂 History", "h:0"), B("⚙️ Settings", "st")]]
+    if web_url:
+        rows.append([U("🌐 Open dashboard", web_url)])
+    return t, rows
+
+
+def help_screen():
+    t = (head("❓ <b>HOW IT WORKS</b>") +
+         "\n<b>1 · Slate</b> — paste YouTube links (many at once is fine)\n"
+         "<b>2 · Script</b> — upload an .srt / .vtt / .txt transcript or paste the text\n"
+         "<b>3 · Roll</b> — tap Analyse; I’ll message you when it wraps\n\n"
+         "<code>/projects</code> · <code>/newproject</code> · <code>/addvideo</code>\n"
+         "<code>/analyze</code> · <code>/history</code> · <code>/settings</code> · <code>/cancel</code>\n\n"
+         "<i>Timed files (.srt/.vtt) give real timestamps. Plain text has none, and I never invent them.</i>")
+    return t, [[B("🏠 Home", "m")]]
+
+
+def error(msg):
+    return head(f"⚠️ <b>CUT!</b>\n{e(msg)}"), [[B("🏠 Home", "m")]]
+
+
+def rate_limited():
+    return "⏱ Easy there, director — give me a few seconds."
+
+
+# ---------- projects ----------
+def projects(items, page, active_id):
+    rows_items, page = chunk(items, page)
+    t = head("🎞 <b>PROJECTS</b> · <i>your productions</i>")
+    t += "\n" + ("Pick one to open it." if items else "<i>Nothing in production yet.</i>")
+    rows = [[B(("🎯 " if p["id"] == active_id else "🎬 ") + short(p["name"], 34), f"p:{p['id']}")] for p in rows_items]
+    rows += pager(page, len(items), "pl")
+    rows.append([B("➕ New project", "pn"), B("🏠 Home", "m")])
+    return t, rows
+
+
+def new_project_prompt():
+    return head("➕ <b>NEW PROJECT</b>\n\nWhat’s this production called?\n<i>Send the name as a message.</i>"), [[B("✖ Cancel", "x")]]
+
+
+def project(p, videos):
+    ready = sum(1 for v in videos if v["status"] == "transcript_ready")
+    t = head(f"🎯 <b>{e(short(p['name'], 50))}</b>")
+    if p.get("topic"):
+        t += f"<i>{e(short(p['topic'], 80))}</i>\n"
+    t += f"\n🎥 {len(videos)} reels  ·  📝 {ready} with transcript"
+    rows = [[B("🔗 Add videos", f"av:{p['id']}"), B(f"🎥 Reels ({len(videos)})", f"pv:{p['id']}:0")],
+            [B(f"🎬 Analyse all ready ({ready})", f"aa:{p['id']}")] if ready else [],
+            [B("◀ Projects", "pl:0"), B("🏠 Home", "m")]]
+    return t, [r for r in rows if r]
+
+
+def add_videos_prompt(p):
+    return (head(f"🔗 <b>ADD VIDEOS</b> → {e(short(p['name'], 40))}\n\n"
+                 "Paste one or many YouTube links.\n"
+                 "<i>Optional title:</i> <code>link | My title</code>\n"
+                 "<i>(titles you type are marked unverified)</i>"),
+            [[B("✖ Cancel", f"p:{p['id']}")]])
+
+
+def videos_list(p, videos, page):
+    chosen, page = chunk(videos, page)
+    t = head(f"🎥 <b>REELS</b> · {e(short(p['name'], 40))}") + ("\nTap a reel to open it." if videos else "\n<i>No reels yet.</i>")
+    icon = lambda v: "✅" if (v.get("latest_job") or {}).get("status") == "completed" else ("📝" if v["status"] == "transcript_ready" else "⬜")
+    rows = [[B(f"{icon(v)} {short(title_of(v), 38)}", f"v:{v['id']}")] for v in chosen]
+    rows += pager(page, len(videos), f"pv:{p['id']}")
+    rows.append([B("🔗 Add videos", f"av:{p['id']}")])
+    rows.append([B("◀ Back", f"p:{p['id']}"), B("🏠 Home", "m")])
+    return t, rows
+
+
+def add_report(p, results):
+    ok = [r for r in results if r["ok"] and r.get("video") and not r.get("duplicate")]
+    t = head(f"🎞 <b>SLATED</b> → {e(short(p['name'], 40))}\n")
+    for r in results:
+        if not r["ok"]:
+            t += f"✖ <code>{e(short(r['url'], 34))}</code>\n   <i>{e(r['reason'])}</i>\n"
+        elif r.get("duplicate"):
+            t += f"↺ {e(short(title_of(r['video']), 40))} <i>(duplicate in this message)</i>\n"
+        else:
+            v = r["video"]
+            flag = "" if r.get("verified") else " ⚠️ <i>unverified</i>"
+            reuse = " ♻️ <i>already researched</i>" if r.get("reused") else ""
+            t += f"✔ {e(short(title_of(v), 40))}{flag}{reuse}\n"
+    t += f"\n<b>{len(ok)}</b> added  ·  <b>{sum(1 for r in results if not r['ok'])}</b> rejected"
+    if any(r["ok"] and not r.get("verified", True) for r in results):
+        t += "\n<i>Unverified = I couldn’t confirm the title with YouTube, so I haven’t made anything up.</i>"
+    return t, [[B("🎥 Open reels", f"pv:{p['id']}:0"), B("🔗 Add more", f"av:{p['id']}")],
+               [B("◀ Project", f"p:{p['id']}"), B("🏠 Home", "m")]]
+
+
+# ---------- video ----------
+def video_card(v):
+    verified = v.get("metadata_source") != "manual"
+    src = {"youtube_api": "YouTube API", "oembed": "YouTube oEmbed"}.get(v.get("metadata_source"), "")
+    t = head(f"🎥 <b>{e(short(title_of(v), 70))}</b>")
+    if v.get("channel_name"):
+        t += f"📺 {e(v['channel_name'])}\n"
+    if v.get("duration_seconds"):
+        t += f"⏱ <code>{tc(v['duration_seconds'])[:8]}</code>\n"
+    t += f"{'✔ Verified via ' + src if verified else '⚠️ Unverified — entered manually'}\n"
+    tx = v.get("transcript")
+    if tx:
+        mode = "timed · segment-level" if tx["timing"] == "segment" else "untimed (no timestamps)"
+        t += f"📝 Script: <b>{mode}</b> · {tx['segments']} segments\n"
+    else:
+        t += "📝 Script: <b>none yet</b> — I can’t analyse without one\n"
+    job = v.get("latest_job")
+    if job:
+        t += f"\n{status_line(job['status'])}\n<code>{strip(job['status'])}</code>"
+    rows = [[B("📝 Replace transcript" if tx else "📝 Add transcript", f"tx:{v['id']}")]]
+    if job and job["status"] == "completed":
+        rows.append([B("📊 View report", f"jr:{job['id']}"), B("🎬 Re-run", f"an:{v['id']}")])
+    elif job and job["status"] not in ("failed",):
+        rows.append([B("🔄 Refresh status", f"j:{job['id']}")])
+    else:
+        rows.append([B("🎬 Analyse", f"an:{v['id']}")])
+    rows.append([U("▶ Watch on YouTube", v["url"])])
+    rows.append(([B("◀ Reels", f"pv:{v['_pid']}:0")] if v.get("_pid") else []) + [B("🏠 Home", "m")])
+    return t, [r for r in rows if r]
+
+
+def transcript_prompt(v):
+    return (head(f"📝 <b>SCRIPT</b> → {e(short(title_of(v), 40))}\n\n"
+                 "Upload an <b>.srt</b> or <b>.vtt</b> file, or paste the transcript text.\n"
+                 "<i>Timed files give real timestamps. Plain text is stored untimed.</i>"),
+            [[B("✖ Cancel", f"v:{v['id']}")]])
+
+
+def transcript_saved(v, info):
+    mode = "⏱ timed — timestamps preserved" if info["timing"] == "segment" else "🕳 untimed — no timestamps (none invented)"
+    t = head(f"📝 <b>SCRIPT LOCKED</b> → {e(short(title_of(v), 40))}\n\n{mode}\n{info['segments']} segments")
+    for w in info.get("warnings", []):
+        t += f"\n⚠️ <i>{e(w)}</i>"
+    if info.get("released_jobs"):
+        t += "\n\n⏳ Your waiting analysis is now <b>queued</b>."
+    rows = [[B("🎬 Analyse now", f"an:{v['id']}")] if not info.get("released_jobs") else [B("🔄 Check status", f"v:{v['id']}")],
+            [B("🎥 Reel", f"v:{v['id']}"), B("🏠 Home", "m")]]
+    return t, [r for r in rows if r]
+
+
+def file_picker(videos):
+    t = head("📎 <b>Got your file.</b>\nWhich reel is this script for?")
+    rows = [[B(f"📝 {short(title_of(v), 40)}", f"tf:{v['id']}")] for v in videos[:8]]
+    rows.append([B("✖ Cancel", "x")])
+    return t, rows
+
+
+# ---------- jobs ----------
+def job_card(job, video):
+    st = job["status"]
+    t = head(f"🎬 <b>{e(short(title_of(video), 50))}</b>\n\n{status_line(st)}\n<code>{strip(st)}</code>")
+    if st == "waiting_for_transcript":
+        t += "\n\nUpload a transcript and I’ll start automatically."
+    if st in ("queued", "analysing"):
+        t += "\n\n<i>Running in the background. I’ll message you when it wraps.</i>"
+    if st == "failed":
+        t += f"\n\n<i>{e(short(job.get('error') or 'Unknown error', 160))}</i>"
+    rows = []
+    if st == "completed":
+        rows.append([B("📊 View report", f"jr:{job['id']}")])
+    elif st == "waiting_for_transcript":
+        rows.append([B("📝 Add transcript", f"tx:{video['id']}")])
+    elif st == "failed":
+        rows.append([B("🔁 Try again", f"an:{video['id']}")])
+    else:
+        rows.append([B("🔄 Refresh", f"j:{job['id']}")])
+    rows.append([B("🎥 Reel", f"v:{video['id']}"), B("🏠 Home", "m")])
+    return t, rows
+
+
+def clip_card(c, n=1):
+    """Formatting for FUTURE clip recommendations. v0.2 generates none."""
+    dur = c["end"] - c["start"]
+    t = f"✂️ <b>CUT {n:02d}</b> · {e(c.get('title', ''))}\n<code>{tc(c['start'])} → {tc(c['end'])}</code> · {dur:.1f}s\n"
+    if c.get("hook"):
+        t += f"🪝 <i>{e(c['hook'])}</i>\n"
+    if c.get("confidence"):
+        t += f"🎯 Timestamp confidence: <b>{e(c['confidence'])}</b>\n"
+    return t
+
+
+def report(job, video, result):
+    p = result["payload"]
+    t = head(f"📊 <b>DAILIES REPORT</b> · <i>transcript audit</i>\n\n<b>{e(short(title_of(video), 60))}</b>")
+    t += f"\n\n📝 Script: <b>{'timed' if p['timing'] == 'segment' else 'untimed'}</b>  ·  {p['segments']} segments  ·  {p['words']:,} words"
+    if p["timing"] == "segment" and p.get("first_start") is not None:
+        t += f"\n⏱ <code>{tc(p['first_start'])} → {tc(p['last_end'])}</code>"
+    ok = p["timestamp_ready"]
+    t += f"\n\n{'✅ <b>Timestamps look consistent</b>' if ok else '⚠️ <b>Timestamps not usable yet</b>'}"
+    for i in [x for x in p["issues"] if x["level"] in ("error", "warning", "info")][:4]:
+        t += f"\n  {'✖' if i['level'] == 'error' else '▫️'} {e(short(i['message'], 120))}"
+    clips = p.get("clips") or []
+    if clips:
+        t += "\n\n" + "\n".join(clip_card(c, n + 1) for n, c in enumerate(clips[:3]))
+    else:
+        t += ("\n\n🎬 <b>Moment detection:</b> <i>not in this version.</i> No clips are generated yet — "
+              "I won’t fake them.")
+    t += "\n\n<i>Timestamps come from your file (caption level), not frame-verified.</i>"
+    return t, [[B("🎥 Reel", f"v:{video['id']}"), B("🗂 History", "h:0")], [B("🏠 Home", "m")]]
+
+
+def history(jobs, page):
+    chosen, page = chunk(jobs, page)
+    t = head("🗂 <b>HISTORY</b> · <i>previous results</i>") + ("\nTap one to reopen it." if jobs else "\n<i>Nothing yet. Analyse a reel and it shows up here.</i>")
+    rows = []
+    for j in chosen:
+        icon = STATUS.get(j["status"], ("•",))[0]
+        rows.append([B(f"{icon} {short(title_of(j.get('video') or {}), 36)}", f"jr:{j['id']}" if j["status"] == "completed" else f"j:{j['id']}")])
+    rows += pager(page, len(jobs), "h")
+    rows.append([B("🏠 Home", "m")])
+    return t, rows
+
+
+def analyse_menu(p, videos):
+    ready = [v for v in videos if v["status"] == "transcript_ready"]
+    t = head(f"🎬 <b>ANALYSE</b> · {e(short(p['name'], 40))}\n\n{len(ready)} of {len(videos)} reels have a script.")
+    rows = [[B(f"🎬 Analyse all ready ({len(ready)})", f"aa:{p['id']}")]] if ready else []
+    rows += [[B(f"🎬 {short(title_of(v), 38)}", f"an:{v['id']}")] for v in ready[:5]]
+    rows.append([B("🎥 Reels", f"pv:{p['id']}:0"), B("🏠 Home", "m")])
+    return t, rows
+
+
+# ---------- settings ----------
+def settings(prefs):
+    cl = prefs["clip_length"]
+    t = head("⚙️ <b>SETTINGS</b>\n\n🔔 Notifications: <b>" + ("ON" if prefs["notify"] else "OFF") + "</b>\n"
+             f"✂️ Preferred clip length: <b>{LENGTHS[cl][0]}</b> ({LENGTHS[cl][1]})\n"
+             "<i>Clip length takes effect once moment detection ships.</i>")
+    rows = [[B(f"🔔 Notifications: {'ON' if prefs['notify'] else 'OFF'}  (tap to switch)", "sn")],
+            [B(("✔ " if k == cl else "") + v[0], f"sl:{k}") for k, v in LENGTHS.items()],
+            [B("🔓 Unlink Telegram", "us")],
+            [B("🏠 Home", "m")]]
+    return t, rows
+
+
+def confirm_unlink():
+    return (head("🔓 <b>UNLINK TELEGRAM?</b>\n\nYour projects stay safe on the website. "
+                 "This chat just loses access until you link again."),
+            [[B("Yes, unlink", "uc"), B("Keep linked", "st")]])
+
+
+def unlinked_done():
+    return head("🔓 <b>UNLINKED</b>\nSee you on the next shoot."), None
+
+
+def queued_batch(p, n):
+    if not n:
+        return (head(f"🎬 <b>NOTHING TO ROLL</b>\nNo reel in {e(short(p['name'], 40))} has a script that isn’t already running or done."),
+                [[B("🎥 Reels", f"pv:{p['id']}:0"), B("🏠 Home", "m")]])
+    return (head(f"⏳ <b>QUEUED</b> · {n} reel{'s' if n != 1 else ''}\n<code>{strip('queued')}</code>\n\n"
+                 "<i>Running in the background. I’ll message you as each one wraps.</i>"),
+            [[B("🗂 History", "h:0"), B("◀ Project", f"p:{p['id']}")], [B("🏠 Home", "m")]])

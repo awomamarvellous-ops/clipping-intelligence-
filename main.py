@@ -1,19 +1,69 @@
+"""One backend, two interfaces: the website (REST + static files) and the Telegram bot."""
+import hmac
+import logging
 import os
+import threading
+from contextlib import asynccontextmanager
+
 from dotenv import load_dotenv
 
 load_dotenv()
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from supabase import create_client
 
-from transcript import parse_transcript
-from youtube import fetch_metadata, parse_video_id
+from bot import Bot, poll_forever
+from db import SupabaseDB
+from jobs import JobRunner
+from ratelimit import RateLimiter
+from service import MAX_TRANSCRIPT_BYTES, Service, ServiceError
+from tg import Telegram
+from youtube import MetadataResolver
 
-app = FastAPI(title="Clip Intelligence API", version="0.1.0")
+log = logging.getLogger("app")
+HERE = os.path.dirname(os.path.abspath(__file__))
+SECRET_KEY = os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_SERVICE_KEY", "")  # sb_secret_… or legacy service_role
+limiter = RateLimiter()
 
-db = create_client(os.environ.get("SUPABASE_URL", ""), os.environ.get("SUPABASE_SERVICE_KEY", ""))
+from supabase import create_client  # noqa: E402
+
+client = create_client(os.environ.get("SUPABASE_URL", ""), SECRET_KEY)
+svc = Service(SupabaseDB(client), MetadataResolver(os.getenv("YOUTUBE_API_KEY")))  # key is optional
+runner = JobRunner(svc)
+svc.enqueue = runner.enqueue
+
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+BOT_USERNAME = os.getenv("TELEGRAM_BOT_USERNAME", "").lstrip("@")
+WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
+MODE = os.getenv("TELEGRAM_MODE", "polling")  # polling (no public URL needed) | webhook
+PUBLIC_URL = os.getenv("PUBLIC_URL", "").rstrip("/")
+bot = Bot(svc, Telegram(TOKEN), web_url=PUBLIC_URL) if TOKEN else None
+if bot:
+    runner.on_done = bot.notify_job
+
+
+@asynccontextmanager
+async def lifespan(app):
+    runner.recover()
+    runner.start()
+    stop = threading.Event()
+    if bot:
+        try:
+            bot.tg.set_commands()
+            if MODE == "webhook":
+                if not (PUBLIC_URL and WEBHOOK_SECRET):
+                    raise RuntimeError("Webhook mode needs PUBLIC_URL and TELEGRAM_WEBHOOK_SECRET")
+                bot.tg.set_webhook(f"{PUBLIC_URL}/telegram/webhook", WEBHOOK_SECRET)
+            else:
+                threading.Thread(target=poll_forever, args=(bot, stop), daemon=True, name="tg-poll").start()
+        except Exception:
+            log.exception("Telegram startup failed; the website still works")
+    yield
+    stop.set()
+
+
+app = FastAPI(title="Clip Intelligence API", version="0.2.0", lifespan=lifespan)
 
 
 def current_user(authorization: str = Header(default="")) -> str:
@@ -21,139 +71,117 @@ def current_user(authorization: str = Header(default="")) -> str:
     if not token:
         raise HTTPException(401, "Sign in to continue.")
     try:
-        return db.auth.get_user(token).user.id
+        uid = client.auth.get_user(token).user.id
     except Exception:
         raise HTTPException(401, "Your session has expired. Sign in again.")
+    if not limiter.allow(f"api:{uid}", 120, 60):
+        raise HTTPException(429, "Too many requests. Slow down a little.")
+    return uid
 
 
-def owned_project(project_id: str, user_id: str) -> dict:
-    res = db.table("projects").select("*").eq("id", project_id).eq("owner_id", user_id).execute()
-    if not res.data:
-        raise HTTPException(404, "Project not found.")
-    return res.data[0]
+def run(fn, *a, **kw):
+    try:
+        return fn(*a, **kw)
+    except ServiceError as exc:
+        raise HTTPException(exc.status, str(exc))
 
 
 @app.get("/health")
 def health():
-    return {"ok": True, "version": "0.1.0"}
+    return {"ok": True, "version": "0.2.0", "telegram": bool(bot), "telegram_mode": MODE if bot else None,
+            "youtube_api_key": bool(os.getenv("YOUTUBE_API_KEY"))}
 
 
+# ---------- projects & videos (same API the v0.1 website used) ----------
 class NewProject(BaseModel):
     name: str
     topic: str | None = None
-
-
-@app.post("/projects")
-def create_project(body: NewProject, user: str = Depends(current_user)):
-    name = body.name.strip()
-    if not name:
-        raise HTTPException(422, "Give the project a name.")
-    res = db.table("projects").insert({"owner_id": user, "name": name, "topic": body.topic}).execute()
-    return res.data[0]
-
-
-@app.get("/projects")
-def list_projects(user: str = Depends(current_user)):
-    return db.table("projects").select("*").eq("owner_id", user).order("created_at", desc=True).execute().data
 
 
 class AddVideos(BaseModel):
     urls: list[str]
 
 
+@app.post("/projects")
+def create_project(body: NewProject, user: str = Depends(current_user)):
+    return run(svc.create_project, user, body.name, body.topic)
+
+
+@app.get("/projects")
+def list_projects(user: str = Depends(current_user)):
+    return svc.list_projects(user)
+
+
 @app.post("/projects/{project_id}/videos")
 def add_videos(project_id: str, body: AddVideos, user: str = Depends(current_user)):
-    owned_project(project_id, user)
-
-    results, valid = [], {}
-    for url in body.urls:
-        vid = parse_video_id(url)
-        if vid:
-            valid.setdefault(vid, url)
-        else:
-            results.append({"url": url, "ok": False, "reason": "Not a valid YouTube video link."})
-
-    known = {}
-    if valid:
-        rows = db.table("videos").select("*").in_("youtube_id", list(valid)).execute().data
-        known = {r["youtube_id"]: r for r in rows}
-
-    new_ids = [v for v in valid if v not in known]
-    meta = fetch_metadata(new_ids) if new_ids else {}
-
-    for vid, url in valid.items():
-        row = known.get(vid)
-        if not row:
-            m = meta.get(vid)
-            if not m:
-                results.append({"url": url, "ok": False, "reason": "Video not found, private or unavailable."})
-                continue
-            creator = (
-                db.table("creators")
-                .upsert({"youtube_channel_id": m["channel_id"], "name": m["channel_name"]}, on_conflict="youtube_channel_id")
-                .execute()
-                .data[0]
-            )
-            row = (
-                db.table("videos")
-                .insert({
-                    "youtube_id": vid,
-                    "creator_id": creator["id"],
-                    "title": m["title"],
-                    "url": f"https://www.youtube.com/watch?v={vid}",
-                    "duration_seconds": m["duration_seconds"],
-                    "published_at": m["published_at"],
-                })
-                .execute()
-                .data[0]
-            )
-        db.table("project_videos").upsert({"project_id": project_id, "video_id": row["id"]}).execute()
-        results.append({"url": url, "ok": True, "video": row, "reused": vid in known})
-    return results
+    return run(svc.add_videos, user, project_id, body.urls)
 
 
 @app.get("/projects/{project_id}/videos")
 def project_videos(project_id: str, user: str = Depends(current_user)):
-    owned_project(project_id, user)
-    links = db.table("project_videos").select("video_id").eq("project_id", project_id).execute().data
-    ids = [l["video_id"] for l in links]
-    if not ids:
-        return []
-    return db.table("videos").select("*, creators(name)").in_("id", ids).execute().data
+    return run(svc.list_project_videos, user, project_id)
 
 
 @app.post("/videos/{video_id}/transcript")
-async def add_transcript(
-    video_id: str,
-    file: UploadFile | None = File(default=None),
-    text: str | None = Form(default=None),
-    user: str = Depends(current_user),
-):
-    raw = (await file.read()).decode("utf-8", errors="replace") if file else (text or "")
-    parsed = parse_transcript(raw)
-    if not parsed["segments"]:
-        raise HTTPException(422, "No transcript text found. Upload an .srt, .vtt or .txt file, or paste the text.")
-    db.table("transcripts").insert({
-        "video_id": video_id,
-        "source": "user_file" if file else "user_text",
-        "timing": parsed["timing"],
-        "segments": parsed["segments"],
-    }).execute()
-    db.table("videos").update({"status": "transcript_ready"}).eq("id", video_id).execute()
-    return {"timing": parsed["timing"], "segments": len(parsed["segments"])}
+async def add_transcript(video_id: str, file: UploadFile | None = File(default=None),
+                         text: str | None = Form(default=None), user: str = Depends(current_user)):
+    if file:
+        data = await file.read(MAX_TRANSCRIPT_BYTES + 1)  # never read more than the limit allows
+        return run(svc.add_transcript, user, video_id, data, file.filename)
+    return run(svc.add_transcript, user, video_id, text or "")
 
 
-# ---- Web app (same server, so no CORS and one thing to host) ----
-HERE = os.path.dirname(os.path.abspath(__file__))
+@app.post("/videos/{video_id}/analyze")
+def analyze(video_id: str, user: str = Depends(current_user)):
+    job, created = run(svc.request_analysis, user, video_id)
+    return {"job": job, "created": created}
+
+
+@app.get("/jobs")
+def jobs(user: str = Depends(current_user)):
+    return svc.list_jobs(user)
+
+
+@app.get("/jobs/{job_id}")
+def job(job_id: str, user: str = Depends(current_user)):
+    return {"job": run(svc.get_job, user, job_id), "result": svc.get_result(user, job_id)}
+
+
+# ---------- Telegram ----------
+@app.post("/telegram/link-token")
+def link_token(user: str = Depends(current_user)):
+    token = svc.create_link_token(user)
+    return {"token": token, "expires_in": 600,
+            "deep_link": f"https://t.me/{BOT_USERNAME}?start=link_{token}" if BOT_USERNAME else None}
+
+
+@app.get("/telegram/status")
+def telegram_status(user: str = Depends(current_user)):
+    return {"enabled": bool(bot), "linked": len(svc.links_for_user(user))}
+
+
+def valid_webhook_secret(header_value: str | None) -> bool:
+    return bool(WEBHOOK_SECRET) and hmac.compare_digest(header_value or "", WEBHOOK_SECRET)
+
+
+@app.post("/telegram/webhook")
+async def telegram_webhook(request: Request, background: BackgroundTasks,
+                           x_telegram_bot_api_secret_token: str | None = Header(default=None)):
+    if not bot or MODE != "webhook" or not valid_webhook_secret(x_telegram_bot_api_secret_token):
+        raise HTTPException(403, "Forbidden")
+    update = await request.json()
+    background.add_task(bot.handle_update, update)  # answer Telegram instantly; work happens after
+    return {"ok": True}
+
+
+# ---------- web app files (explicit list so .env and source are never served) ----------
+def _file(name, media=None):
+    return FileResponse(os.path.join(HERE, name), media_type=media)
 
 
 @app.get("/config")
 def config():
     return {"supabase_url": os.getenv("SUPABASE_URL", ""), "supabase_anon_key": os.getenv("SUPABASE_ANON_KEY", "")}
-
-
-def _file(name: str, media: str | None = None):
-    return FileResponse(os.path.join(HERE, name), media_type=media)
 
 
 @app.get("/")

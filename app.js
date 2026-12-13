@@ -60,7 +60,11 @@ async function dashboard() {
       <div><button id="create" disabled>Create project</button></div>
     </div>
     <p class="err" id="err"></p>
-    <div id="list"></div>`;
+    <div id="list"></div>
+    <h2>Telegram</h2>
+    <p class="muted">Run Clip Intelligence from Telegram with the same projects and results.</p>
+    <button id="tg" class="secondary">Link Telegram</button>
+    <div id="tgbox"></div>`;
   const name = view.querySelector("#name"), btn = view.querySelector("#create");
   name.oninput = () => (btn.disabled = !name.value.trim());
   const load = async () => {
@@ -80,12 +84,20 @@ async function dashboard() {
     } catch (e) { view.querySelector("#err").textContent = e.message; }
   };
   load();
+  view.querySelector("#tg").onclick = async () => {
+    const box = view.querySelector("#tgbox");
+    try {
+      const t = await api("/telegram/link-token", { method: "POST" });
+      box.innerHTML = (t.deep_link ? `<p><a class="btn" href="${esc(t.deep_link)}" target="_blank" rel="noopener">Open Telegram and link</a></p>` : "") +
+        `<p class="muted">Or send this to the bot (valid 10 minutes, single use):</p><p><code>/link ${esc(t.token)}</code></p>`;
+    } catch (e) { box.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+  };
 }
 
 async function project(id) {
   view.innerHTML = `
     <h1>Add videos</h1>
-    <p class="muted">Paste one or more YouTube links, separated by spaces or new lines.</p>
+    <p class="muted">Paste one or more YouTube links. Optional title: <code>link | My title</code> (marked unverified).</p>
     <textarea id="urls" placeholder="https://www.youtube.com/watch?v=…"></textarea>
     <div style="margin:.75rem 0"><button id="add" disabled>Add videos</button></div>
     <p class="err" id="err"></p><div id="results"></div>
@@ -101,8 +113,11 @@ async function project(id) {
         const ready = v.status !== "needs_transcript";
         return `<div class="item ${ready ? "ready" : "missing"}">
           <strong>${esc(v.title)}</strong>
-          <span class="muted">${esc(v.creators && v.creators.name)} · ${fmt(v.duration_seconds)}</span>
+          <span class="muted">${esc(v.channel_name || "")}${v.duration_seconds ? " · " + fmt(v.duration_seconds) : ""}</span>
+          ${v.metadata_source === "manual" ? `<span class="badge missing">Unverified title (entered manually)</span>` : ""}
           <div class="badge ${ready ? "ready" : "missing"}">${ready ? "Transcript ready" : "Can’t analyse yet: no transcript"}</div>
+          ${v.latest_job ? `<div class="muted">Analysis: ${esc(v.latest_job.status.replace(/_/g, " "))}</div>` : ""}
+          ${ready && !(v.latest_job && ["queued","analysing","validating","received"].includes(v.latest_job.status)) ? `<button class="analyse secondary" data-id="${esc(v.id)}">Analyse</button>` : ""}
           ${ready ? "" : `<details data-id="${esc(v.id)}"><summary>Add transcript</summary>
             <p class="muted">Upload an .srt, .vtt or .txt file, or paste the transcript. Files with timings give the most accurate timestamps.</p>
             <input type="file" accept=".srt,.vtt,.txt">
@@ -111,6 +126,11 @@ async function project(id) {
         </div>`;
       }).join("") : `<p class="muted">No videos yet.</p>`;
 
+      box.querySelectorAll(".analyse").forEach(b => b.onclick = async () => {
+        b.disabled = true; err.textContent = "";
+        try { await api(`/videos/${b.dataset.id}/analyze`, { method: "POST" }); load(); }
+        catch (e) { err.textContent = e.message; b.disabled = false; }
+      });
       box.querySelectorAll("details").forEach(d => {
         const send = async body => {
           err.textContent = "";
@@ -134,7 +154,7 @@ async function project(id) {
     add.disabled = true; add.textContent = "Checking…"; err.textContent = "";
     try {
       const res = await api(`/projects/${id}/videos`, {
-        method: "POST", body: JSON.stringify({ urls: urls.value.split(/\s+/).filter(Boolean) }),
+        method: "POST", body: JSON.stringify({ urls: [urls.value] }),
       });
       view.querySelector("#results").innerHTML =
         res.filter(r => !r.ok).map(r => `<p class="err">${esc(r.url)}: ${esc(r.reason)}</p>`).join("") +
