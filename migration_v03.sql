@@ -1,6 +1,13 @@
 -- Clip Intelligence v0.3 migration: permissions audit + integrity. Idempotent. Run AFTER migration_v02.sql.
 -- (migration_v02.sql is also safe to run again if a table or column is missing.)
 
+-- 0. The server's key (service_role) must keep full access. Explicit, in case defaults differ per project.
+grant usage on schema public to service_role;
+grant all on all tables in schema public to service_role;
+grant all on all sequences in schema public to service_role;
+alter default privileges in schema public grant all on tables to service_role;
+alter default privileges in schema public grant all on sequences to service_role;
+
 -- 1. The browser never queries these tables (it only uses Supabase for sign-in); the backend uses the
 --    secret key. So the public roles get NO table access at all: defence in depth on top of RLS.
 revoke all on all tables in schema public from anon, authenticated;

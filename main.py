@@ -4,14 +4,20 @@ import logging
 import os
 import secrets
 import threading
+import time
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
 
 load_dotenv()
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-
 import selfcheck  # noqa: E402
+
+selfcheck.clean_env(os.environ)  # strip stray spaces/quotes/newlines from pasted values
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+for _h in logging.getLogger().handlers:
+    _h.addFilter(selfcheck.RedactFilter())  # no token or key may ever reach the logs
+for _noisy in ("httpx", "httpcore", "hpack", "h2"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)  # httpx INFO lines print full URLs, incl. the bot token
 
 _problems, _warnings = selfcheck.check_env(os.environ)
 for _w in _warnings:
@@ -60,7 +66,7 @@ DB_GAPS: list[str] = []
 async def lifespan(app):
     DB_GAPS[:] = selfcheck.missing_tables(svc.db)
     if DB_GAPS:
-        log.error("DATABASE INCOMPLETE, missing: %s. %s", DB_GAPS, selfcheck.SETUP_MSG)
+        log.error("DATABASE PROBLEMS: %s. %s", DB_GAPS, selfcheck.gap_advice(DB_GAPS))
     runner.recover()
     runner.start()
     stop = threading.Event()
@@ -79,7 +85,7 @@ async def lifespan(app):
     stop.set()
 
 
-app = FastAPI(title="Clip Intelligence API", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="Clip Intelligence API", version="0.3.1", lifespan=lifespan)
 
 
 def current_user(authorization: str = Header(default="")) -> str:
@@ -102,9 +108,16 @@ def run(fn, *a, **kw):
         raise HTTPException(exc.status, str(exc))
 
 
+_health = {"at": 0.0}
+
+
 @app.get("/health")
 def health():
-    return {"ok": not DB_GAPS, "version": "0.3.0", "database": "ok" if not DB_GAPS else "incomplete",
+    if time.monotonic() - _health["at"] > 30:  # re-check so fixing the database shows up without a restart
+        DB_GAPS[:] = selfcheck.missing_tables(svc.db)
+        _health["at"] = time.monotonic()
+    return {"ok": not DB_GAPS, "version": "0.3.1", "database": "ok" if not DB_GAPS else "problems",
+            "database_problems": DB_GAPS,
             "telegram": bool(bot), "telegram_mode": MODE if bot else None,
             "youtube_api_key": bool(os.getenv("YOUTUBE_API_KEY"))}
 

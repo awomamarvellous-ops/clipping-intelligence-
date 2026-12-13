@@ -2,14 +2,53 @@
 Run `python selfcheck.py` any time something misbehaves: it names the exact problem."""
 import base64
 import json
+import logging
 import os
+import re
 import secrets
+import traceback
 
 TABLES = ["projects", "creators", "videos", "project_videos", "transcripts", "moments", "telegram_links",
           "link_tokens", "analysis_jobs", "analysis_results", "clip_recommendations", "editorial_decisions",
           "compilations", "compilation_items"]
 # columns that migration_v02.sql added; a missing one makes inserts fail
 REQUIRED_COLUMNS = {"videos": "channel_name,metadata_source", "transcripts": "user_id,provenance"}
+
+
+CLEAN_KEYS = ["SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_SECRET_KEY", "SUPABASE_SERVICE_KEY", "YOUTUBE_API_KEY",
+              "TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_USERNAME", "TELEGRAM_WEBHOOK_SECRET", "PUBLIC_URL", "TELEGRAM_MODE"]
+
+
+def clean_env(env) -> None:
+    """Strip spaces, newlines and wrapping quotes that sneak in when pasting values on a phone."""
+    for k in CLEAN_KEYS:
+        v = env.get(k)
+        if v:
+            env[k] = v.strip().strip("\"'").strip()
+
+
+_SECRET_PATTERNS = [(re.compile(r"bot\d{6,}:[A-Za-z0-9_-]{20,}"), "bot<redacted>"),
+                    (re.compile(r"sb_secret_[A-Za-z0-9_-]+"), "sb_secret_<redacted>"),
+                    (re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}"), "<jwt redacted>")]
+
+
+def redact(text: str) -> str:
+    for pat, repl in _SECRET_PATTERNS:
+        text = pat.sub(repl, text)
+    return text
+
+
+class RedactFilter(logging.Filter):
+    """Last line of defence: no log line may ever contain a bot token or key."""
+    def filter(self, record):
+        try:
+            record.msg, record.args = redact(record.getMessage()), ()
+            if record.exc_info:  # tracebacks are formatted later, so redact them here
+                record.exc_text = redact("".join(traceback.format_exception(*record.exc_info)))
+                record.exc_info = None
+        except Exception:
+            pass
+        return True
 
 
 def key_role(key: str) -> str:
@@ -56,26 +95,45 @@ def check_env(env) -> tuple[list[str], list[str]]:
     return problems, warnings
 
 
+def _is_permission(exc) -> bool:
+    t = f"{type(exc).__name__}: {exc}".lower()
+    return any(x in t for x in ("403", "forbidden", "permission denied", "42501", "row-level security"))
+
+
 def missing_tables(db) -> list[str]:
-    """Names of tables/columns the app needs but the database doesn't have."""
+    """Problems with tables/columns, each saying WHICH kind: 'permission denied' or 'missing'."""
     bad = []
     for t in TABLES:
         try:
             db.select(t, limit=1)
-        except Exception:
-            bad.append(t)
+        except Exception as exc:
+            bad.append(f"{t} (permission denied)" if _is_permission(exc) else f"{t} (missing)")
+    broken = {g.split(" ")[0] for g in bad}
     for t, cols in REQUIRED_COLUMNS.items():
-        if t in bad:
+        if t in broken:
             continue
         try:
             db.select(t, limit=1, cols=cols)
-        except Exception:
-            bad.append(f"{t} (missing columns: {cols})")
+        except Exception as exc:
+            bad.append(f"{t} (permission denied)" if _is_permission(exc) else f"{t} (missing columns: {cols})")
     return bad
+
+
+def gap_advice(gaps) -> str:
+    perm = [g for g in gaps if "permission denied" in g]
+    miss = [g for g in gaps if "permission denied" not in g]
+    out = []
+    if perm:
+        out.append(PERM_MSG)
+    if miss:
+        out.append(SETUP_MSG)
+    return " ".join(out)
 
 
 SETUP_MSG = ("The database isn't fully set up (a table or column is missing). In Supabase run migration_v02.sql "
              "and then migration_v03.sql, then try again.")
+PERM_MSG = ("Your Supabase key is valid, but the database refuses it access to some tables. In Supabase run "
+            "fix_permissions.sql, then restart the app. (Also make sure SUPABASE_SECRET_KEY is the secret key, not the anon key.)")
 KEY_MSG = ("The server can't write to the database. Its Supabase key looks wrong: SUPABASE_SECRET_KEY must be the "
            "secret / service_role key, not the anon key.")
 
@@ -84,8 +142,10 @@ def friendly_db_error(exc) -> str | None:
     text = f"{type(exc).__name__}: {exc}".lower()
     if any(s in text for s in ("does not exist", "pgrst205", "pgrst204", "could not find the", "schema cache", "42p01", "42703")):
         return SETUP_MSG
-    if any(s in text for s in ("row-level security", "permission denied", "42501", "invalid api key", "jwt", "apikey")):
+    if any(s in text for s in ("invalid api key", "invalid jwt", "jwt expired", "apikey")):
         return KEY_MSG
+    if _is_permission(exc):
+        return PERM_MSG
     return None
 
 
@@ -101,6 +161,7 @@ def describe_error(exc, ref=None) -> tuple[int, str]:
 if __name__ == "__main__":
     from dotenv import load_dotenv
     load_dotenv()
+    clean_env(os.environ)
     problems, warnings = check_env(os.environ)
     for w in warnings:
         print("WARNING:", w)
@@ -112,6 +173,6 @@ if __name__ == "__main__":
     from db import SupabaseDB
     sec = os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_SERVICE_KEY")
     gaps = missing_tables(SupabaseDB(create_client(os.environ["SUPABASE_URL"], sec)))
-    print("Database: OK" if not gaps else "Database INCOMPLETE:\n  - " + "\n  - ".join(gaps) + "\n" + SETUP_MSG)
+    print("Database: OK" if not gaps else "Database PROBLEMS:\n  - " + "\n  - ".join(gaps) + "\n" + gap_advice(gaps))
     print("YouTube API key:", "set" if os.getenv("YOUTUBE_API_KEY") else "not set (zero-payment mode, fine)")
     print("Telegram bot:", "configured" if os.getenv("TELEGRAM_BOT_TOKEN") else "not configured")

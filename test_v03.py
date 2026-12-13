@@ -160,7 +160,7 @@ class Config(unittest.TestCase):
                 if k.get("cols") == "channel_name,metadata_source": raise RuntimeError("column does not exist")
                 return super().select(table, *a, **k)
         gaps = missing_tables(Broken())
-        self.assertIn("telegram_links", gaps)
+        self.assertIn("telegram_links (missing)", gaps)
         self.assertTrue(any(g.startswith("videos (missing columns") for g in gaps))
         self.assertEqual(missing_tables(MemoryDB()), [])
 
