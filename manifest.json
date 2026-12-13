@@ -1,0 +1,11 @@
+{
+  "name": "Clip Intelligence",
+  "short_name": "Clip Intel",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#E9EEF1",
+  "theme_color": "#16324A",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}
