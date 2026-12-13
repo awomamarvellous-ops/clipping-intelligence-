@@ -1,5 +1,7 @@
 """Minimal Telegram Bot API client (plain HTTPS via httpx). Bot token never leaves the server."""
+import html as _html
 import logging
+import re
 
 log = logging.getLogger("tg")
 
@@ -30,20 +32,52 @@ class Telegram:
         return data["result"]
 
     @staticmethod
-    def _markup(keyboard):
-        return {"inline_keyboard": keyboard} if keyboard else {"inline_keyboard": []}
+    def _plain(text):
+        return _html.unescape(re.sub(r"<[^>]+>", "", text))
+
+    @staticmethod
+    def _no_urls(keyboard):
+        rows = [[b for b in row if "url" not in b] for row in keyboard]
+        return [r for r in rows if r]
+
+    def _deliver(self, method, base, text, keyboard, clear_markup):
+        """Send/edit with two safety nets: drop URL buttons Telegram rejects, and fall back to plain
+        text if the HTML can't be parsed. A screen should degrade, never disappear."""
+        def params(txt, kb, html):
+            p = dict(base, text=txt, link_preview_options={"is_disabled": True})
+            if html:
+                p["parse_mode"] = "HTML"
+            if kb:
+                p["reply_markup"] = {"inline_keyboard": kb}
+            elif clear_markup:
+                p["reply_markup"] = {"inline_keyboard": []}  # edits: explicitly remove old buttons
+            return p
+
+        html, kb = True, keyboard
+        for _ in range(3):
+            try:
+                return self.call(method, **params(text if html else self._plain(text), kb, html))
+            except TelegramError as exc:
+                msg = str(exc).lower()
+                if "button" in msg and kb and any("url" in b for r in kb for b in r):
+                    log.warning("Telegram rejected a URL button (%s); retrying without URL buttons", exc)
+                    kb = self._no_urls(kb)
+                elif "parse entities" in msg and html:
+                    log.warning("Telegram couldn't parse HTML (%s); retrying as plain text", exc)
+                    html = False
+                else:
+                    raise
+        raise TelegramError("Could not deliver message")
 
     def send(self, chat_id, text, keyboard=None):
-        return self.call("sendMessage", chat_id=chat_id, text=text, parse_mode="HTML",
-                         reply_markup=self._markup(keyboard), link_preview_options={"is_disabled": True})
+        return self._deliver("sendMessage", {"chat_id": chat_id}, text, keyboard, clear_markup=False)
 
     def edit(self, chat_id, message_id, text, keyboard=None):
         try:
-            return self.call("editMessageText", chat_id=chat_id, message_id=message_id, text=text,
-                             parse_mode="HTML", reply_markup=self._markup(keyboard),
-                             link_preview_options={"is_disabled": True})
+            return self._deliver("editMessageText", {"chat_id": chat_id, "message_id": message_id}, text, keyboard,
+                                 clear_markup=True)
         except TelegramError as exc:
-            if "not modified" in str(exc):
+            if "not modified" in str(exc).lower():
                 return None
             raise
 

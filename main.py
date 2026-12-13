@@ -2,15 +2,25 @@
 import hmac
 import logging
 import os
+import secrets
 import threading
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
 
 load_dotenv()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+import selfcheck  # noqa: E402
+
+_problems, _warnings = selfcheck.check_env(os.environ)
+for _w in _warnings:
+    logging.getLogger("startup").warning(_w)
+if _problems:  # a clear message instead of a cryptic crash
+    raise SystemExit("Clip Intelligence can't start:\n  - " + "\n  - ".join(_problems) + "\nSee .env.example, or run: python selfcheck.py")
 
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from bot import Bot, poll_forever
@@ -43,8 +53,14 @@ if bot:
     runner.on_done = bot.notify_job
 
 
+DB_GAPS: list[str] = []
+
+
 @asynccontextmanager
 async def lifespan(app):
+    DB_GAPS[:] = selfcheck.missing_tables(svc.db)
+    if DB_GAPS:
+        log.error("DATABASE INCOMPLETE, missing: %s. %s", DB_GAPS, selfcheck.SETUP_MSG)
     runner.recover()
     runner.start()
     stop = threading.Event()
@@ -63,7 +79,7 @@ async def lifespan(app):
     stop.set()
 
 
-app = FastAPI(title="Clip Intelligence API", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="Clip Intelligence API", version="0.3.0", lifespan=lifespan)
 
 
 def current_user(authorization: str = Header(default="")) -> str:
@@ -88,8 +104,18 @@ def run(fn, *a, **kw):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "version": "0.2.0", "telegram": bool(bot), "telegram_mode": MODE if bot else None,
+    return {"ok": not DB_GAPS, "version": "0.3.0", "database": "ok" if not DB_GAPS else "incomplete",
+            "telegram": bool(bot), "telegram_mode": MODE if bot else None,
             "youtube_api_key": bool(os.getenv("YOUTUBE_API_KEY"))}
+
+
+@app.exception_handler(Exception)
+async def unhandled(request: Request, exc: Exception):
+    """Every unexpected failure becomes a readable JSON message plus a reference that is in the logs."""
+    ref = secrets.token_hex(3)
+    status, message = selfcheck.describe_error(exc, ref)
+    log.error("unhandled %s %s ref=%s", request.method, request.url.path, ref, exc_info=exc)
+    return JSONResponse({"detail": message}, status_code=status)
 
 
 # ---------- projects & videos (same API the v0.1 website used) ----------
@@ -137,6 +163,11 @@ def analyze(video_id: str, user: str = Depends(current_user)):
     return {"job": job, "created": created}
 
 
+@app.post("/projects/{project_id}/analyze")
+def analyze_project(project_id: str, user: str = Depends(current_user)):
+    return {"jobs": run(svc.analyse_project, user, project_id)}
+
+
 @app.get("/jobs")
 def jobs(user: str = Depends(current_user)):
     return svc.list_jobs(user)
@@ -144,7 +175,8 @@ def jobs(user: str = Depends(current_user)):
 
 @app.get("/jobs/{job_id}")
 def job(job_id: str, user: str = Depends(current_user)):
-    return {"job": run(svc.get_job, user, job_id), "result": svc.get_result(user, job_id)}
+    j = run(svc.get_job, user, job_id)
+    return {"job": j, "video": run(svc.get_video, user, j["video_id"]), "result": svc.get_result(user, job_id)}
 
 
 # ---------- Telegram ----------

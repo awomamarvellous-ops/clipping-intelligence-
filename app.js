@@ -1,19 +1,39 @@
 const view = document.getElementById("view");
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const p2 = n => String(n).padStart(2, "0");
 const fmt = s => {
   if (s == null) return "";
-  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60, p = n => String(n).padStart(2, "0");
-  return h ? `${h}:${p(m)}:${p(x)}` : `${m}:${p(x)}`;
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
+  return h ? `${h}:${p2(m)}:${p2(x)}` : `${m}:${p2(x)}`;
+};
+const tc = s => {
+  const ms = Math.round(s * 1000), h = Math.floor(ms / 3600000), m = Math.floor(ms % 3600000 / 60000),
+    x = Math.floor(ms % 60000 / 1000);
+  return `${p2(h)}:${p2(m)}:${p2(x)}.${String(ms % 1000).padStart(3, "0")}`;
+};
+const STATUS = { received: "Received", validating: "Validating", waiting_for_transcript: "Waiting for transcript",
+  queued: "Queued", analysing: "Analysing", completed: "Completed", failed: "Failed" };
+const ACTIVE = ["received", "validating", "queued", "analysing"];
+const SOON = {
+  discover: ["Discover", "Search topics, creators and videos worth investigating."],
+  multi: ["Multi-video research", "Find related, contrasting and building moments across sources."],
+  library: ["Clip library", "Selected moments with source and timestamps."],
+  collections: ["Collections", "Order moments from several videos into a compilation."],
+  export: ["Export centre", "CapCut editing briefs, timestamp sheets and subtitles."],
 };
 
-let sb;
+let sb, pollTimer = null;
+const stopPolling = () => { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } };
+const poll = fn => { stopPolling(); pollTimer = setInterval(fn, 4000); };
 
 async function api(path, init = {}) {
   const { data } = await sb.auth.getSession();
   const headers = new Headers(init.headers || {});
   if (data.session) headers.set("Authorization", "Bearer " + data.session.access_token);
   if (typeof init.body === "string") headers.set("Content-Type", "application/json");
-  const res = await fetch(path, { ...init, headers });
+  let res;
+  try { res = await fetch(path, { ...init, headers }); }
+  catch { throw new Error("Can't reach the server. Check your connection and try again."); }
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || `Request failed (${res.status})`);
@@ -21,14 +41,18 @@ async function api(path, init = {}) {
   return res.json();
 }
 
-const STAGES = {
-  discover: ["Discover", "Search topics, creators and videos worth investigating.", "a later version"],
-  analysis: ["Video analysis", "Moments, context and editorial evaluation for one video.", "v0.2"],
-  multi: ["Multi-video research", "Find related, contrasting and building moments across sources.", "v0.4"],
-  library: ["Clip library", "Selected moments with source and timestamps.", "v0.6"],
-  collections: ["Collections", "Order moments from several videos into a compilation.", "v0.4"],
-  export: ["Export centre", "CapCut editing briefs, timestamp sheets and subtitles.", "v0.6"],
-};
+async function signedIn() { return !!(await sb.auth.getSession()).data.session; }
+
+async function refreshWho() {
+  const { data } = await sb.auth.getSession();
+  const who = document.getElementById("who");
+  if (data.session) {
+    who.innerHTML = `${esc(data.session.user.email || "Signed in")} · <a href="#" id="out">Sign out</a>`;
+    document.getElementById("out").onclick = async e => { e.preventDefault(); await sb.auth.signOut(); location.hash = "#/login"; route(); };
+  } else who.innerHTML = `<a href="#/login">Sign in</a>`;
+}
+
+const needSignIn = () => (view.innerHTML = `<h1>Sign in</h1><p class="muted">Sign in to see your research.</p><a class="btn" href="#/login">Sign in</a>`);
 
 function login() {
   view.innerHTML = `
@@ -37,35 +61,40 @@ function login() {
     <div class="col">
       <input id="email" type="email" placeholder="Email" autocomplete="email">
       <input id="pw" type="password" placeholder="Password" autocomplete="current-password">
-      <p class="err" id="err"></p>
+      <p id="msg"></p>
       <div class="row"><button id="in">Sign in</button><button id="up" class="secondary">Create account</button></div>
     </div>`;
+  const msg = (t, cls = "err") => (view.querySelector("#msg").className = cls, view.querySelector("#msg").textContent = t);
   const go = async mode => {
-    const creds = { email: view.querySelector("#email").value, password: view.querySelector("#pw").value };
-    const { error } = mode === "in" ? await sb.auth.signInWithPassword(creds) : await sb.auth.signUp(creds);
-    if (error) view.querySelector("#err").textContent = error.message;
-    else location.hash = "#/";
+    const creds = { email: view.querySelector("#email").value.trim(), password: view.querySelector("#pw").value };
+    if (!creds.email || !creds.password) return msg("Enter your email and password.");
+    const r = mode === "in" ? await sb.auth.signInWithPassword(creds) : await sb.auth.signUp(creds);
+    if (r.error) return msg(r.error.message);
+    if (!r.data.session) return msg("Account created. Check your email to confirm it, then come back and sign in.", "ok");
+    await refreshWho();
+    if (location.hash === "#/" || location.hash === "") route(); else location.hash = "#/";
   };
   view.querySelector("#in").onclick = () => go("in");
   view.querySelector("#up").onclick = () => go("up");
 }
 
 async function dashboard() {
+  if (!(await signedIn())) return needSignIn();
   view.innerHTML = `
     <h1>Research projects</h1>
-    <p class="muted">One project holds the videos you are investigating for a clip or compilation.</p>
+    <p class="muted">One project holds the videos you are investigating.</p>
     <div class="col" style="margin-bottom:1rem">
       <input id="name" placeholder="Project name, e.g. The psychology of money">
       <input id="topic" placeholder="Topic (optional)">
       <div><button id="create" disabled>Create project</button></div>
     </div>
     <p class="err" id="err"></p>
-    <div id="list"></div>
+    <div id="list"><p class="muted">Loading…</p></div>
     <h2>Telegram</h2>
-    <p class="muted">Run Clip Intelligence from Telegram with the same projects and results.</p>
+    <p class="muted">Use the same projects and results from Telegram.</p>
     <button id="tg" class="secondary">Link Telegram</button>
     <div id="tgbox"></div>`;
-  const name = view.querySelector("#name"), btn = view.querySelector("#create");
+  const name = view.querySelector("#name"), btn = view.querySelector("#create"), err = view.querySelector("#err");
   name.oninput = () => (btn.disabled = !name.value.trim());
   const load = async () => {
     try {
@@ -73,17 +102,16 @@ async function dashboard() {
       view.querySelector("#list").innerHTML = rows.length
         ? rows.map(p => `<a class="item" href="#/project/${esc(p.id)}"><strong>${esc(p.name)}</strong><span class="muted">${esc(p.topic || "No topic set")}</span></a>`).join("")
         : `<p class="muted">No projects yet. Create one above, then add YouTube links.</p>`;
-    } catch (e) {
-      view.querySelector("#err").innerHTML = esc(e.message) + (e.message.includes("Sign in") ? ` <a href="#/login">Go to sign in</a>` : "");
-    }
+    } catch (e) { view.querySelector("#list").innerHTML = ""; err.textContent = e.message; }
   };
   btn.onclick = async () => {
+    btn.disabled = true; err.textContent = "";
     try {
       await api("/projects", { method: "POST", body: JSON.stringify({ name: name.value, topic: view.querySelector("#topic").value || null }) });
-      name.value = ""; view.querySelector("#topic").value = ""; btn.disabled = true; load();
-    } catch (e) { view.querySelector("#err").textContent = e.message; }
+      name.value = ""; view.querySelector("#topic").value = "";
+    } catch (e) { err.textContent = e.message; btn.disabled = false; return; }
+    load();
   };
-  load();
   view.querySelector("#tg").onclick = async () => {
     const box = view.querySelector("#tgbox");
     try {
@@ -92,14 +120,16 @@ async function dashboard() {
         `<p class="muted">Or send this to the bot (valid 10 minutes, single use):</p><p><code>/link ${esc(t.token)}</code></p>`;
     } catch (e) { box.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
   };
+  load();
 }
 
 async function project(id) {
+  if (!(await signedIn())) return needSignIn();
   view.innerHTML = `
     <h1>Add videos</h1>
     <p class="muted">Paste one or more YouTube links. Optional title: <code>link | My title</code> (marked unverified).</p>
     <textarea id="urls" placeholder="https://www.youtube.com/watch?v=…"></textarea>
-    <div style="margin:.75rem 0"><button id="add" disabled>Add videos</button></div>
+    <div class="row" style="margin:.75rem 0"><button id="add" disabled>Add videos</button><button id="all" class="secondary">Analyse all ready</button></div>
     <p class="err" id="err"></p><div id="results"></div>
     <h2>Videos in this project</h2><div id="videos"></div>`;
   const urls = view.querySelector("#urls"), add = view.querySelector("#add"), err = view.querySelector("#err");
@@ -110,14 +140,18 @@ async function project(id) {
       const vids = await api(`/projects/${id}/videos`);
       const box = view.querySelector("#videos");
       box.innerHTML = vids.length ? vids.map(v => {
-        const ready = v.status !== "needs_transcript";
-        return `<div class="item ${ready ? "ready" : "missing"}">
-          <strong>${esc(v.title)}</strong>
+        const ready = v.status !== "needs_transcript", job = v.latest_job, st = job && job.status;
+        const running = st && ACTIVE.includes(st);
+        return `<div class="item ${running ? "running" : ready ? "ready" : "missing"}">
+          <strong>${esc(v.title || "Untitled video")}</strong>
           <span class="muted">${esc(v.channel_name || "")}${v.duration_seconds ? " · " + fmt(v.duration_seconds) : ""}</span>
           ${v.metadata_source === "manual" ? `<span class="badge missing">Unverified title (entered manually)</span>` : ""}
           <div class="badge ${ready ? "ready" : "missing"}">${ready ? "Transcript ready" : "Can’t analyse yet: no transcript"}</div>
-          ${v.latest_job ? `<div class="muted">Analysis: ${esc(v.latest_job.status.replace(/_/g, " "))}</div>` : ""}
-          ${ready && !(v.latest_job && ["queued","analysing","validating","received"].includes(v.latest_job.status)) ? `<button class="analyse secondary" data-id="${esc(v.id)}">Analyse</button>` : ""}
+          ${st ? `<div class="muted">Analysis: ${esc(STATUS[st] || st)}${st === "failed" && job.error ? " · " + esc(job.error) : ""}</div>` : ""}
+          <div class="row" style="margin-top:.4rem">
+          ${st === "completed" ? `<a class="btn" href="#/job/${esc(job.id)}">View report</a>` : ""}
+          ${ready && !running ? `<button class="analyse secondary" data-id="${esc(v.id)}">${st === "completed" ? "Re-run audit" : "Analyse"}</button>` : ""}
+          </div>
           ${ready ? "" : `<details data-id="${esc(v.id)}"><summary>Add transcript</summary>
             <p class="muted">Upload an .srt, .vtt or .txt file, or paste the transcript. Files with timings give the most accurate timestamps.</p>
             <input type="file" accept=".srt,.vtt,.txt">
@@ -125,6 +159,8 @@ async function project(id) {
             <div style="margin-top:.5rem"><button class="save">Save transcript</button></div></details>`}
         </div>`;
       }).join("") : `<p class="muted">No videos yet.</p>`;
+
+      if (vids.some(v => v.latest_job && ACTIVE.includes(v.latest_job.status))) poll(load); else stopPolling();
 
       box.querySelectorAll(".analyse").forEach(b => b.onclick = async () => {
         b.disabled = true; err.textContent = "";
@@ -153,9 +189,7 @@ async function project(id) {
   add.onclick = async () => {
     add.disabled = true; add.textContent = "Checking…"; err.textContent = "";
     try {
-      const res = await api(`/projects/${id}/videos`, {
-        method: "POST", body: JSON.stringify({ urls: [urls.value] }),
-      });
+      const res = await api(`/projects/${id}/videos`, { method: "POST", body: JSON.stringify({ urls: [urls.value] }) });
       view.querySelector("#results").innerHTML =
         res.filter(r => !r.ok).map(r => `<p class="err">${esc(r.url)}: ${esc(r.reason)}</p>`).join("") +
         (res.some(r => r.reused) ? `<p class="muted">Some videos were already researched, so their saved data was reused.</p>` : "");
@@ -163,30 +197,99 @@ async function project(id) {
     } catch (e) { err.textContent = e.message; }
     add.textContent = "Add videos"; add.disabled = !urls.value.trim();
   };
+  view.querySelector("#all").onclick = async () => {
+    err.textContent = "";
+    try {
+      const r = await api(`/projects/${id}/analyze`, { method: "POST" });
+      view.querySelector("#results").innerHTML = `<p class="muted">${r.jobs.length ? r.jobs.length + " queued." : "Nothing to analyse: every video with a transcript is already running or done."}</p>`;
+      load();
+    } catch (e) { err.textContent = e.message; }
+  };
+  load();
+}
+
+async function analysisPage() {
+  if (!(await signedIn())) return needSignIn();
+  view.innerHTML = `<h1>Video analysis</h1>
+    <p class="muted">Transcript audits for your videos: timing, coverage and issues. Finding clips automatically is not available yet.</p>
+    <p class="err" id="err"></p><div id="list"><p class="muted">Loading…</p></div>`;
+  const load = async () => {
+    try {
+      const jobs = await api("/jobs");
+      view.querySelector("#list").innerHTML = jobs.length ? jobs.map(j => {
+        const title = esc((j.video && j.video.title) || "Untitled video"), running = ACTIVE.includes(j.status);
+        const href = j.status === "completed" ? `#/job/${esc(j.id)}` : (j.project_id ? `#/project/${esc(j.project_id)}` : "#/");
+        return `<a class="item ${running ? "running" : j.status === "completed" ? "ready" : "missing"}" href="${href}">
+          <strong>${title}</strong><span class="badge">${esc(STATUS[j.status] || j.status)}</span>
+          <span class="muted">${j.status === "completed" ? "Open report" : j.status === "waiting_for_transcript" ? "Add a transcript in the project" : ""}</span></a>`;
+      }).join("") : `<p class="muted">No analyses yet. Open a project, add a transcript, then tap Analyse.</p>`;
+      if (jobs.some(j => ACTIVE.includes(j.status))) poll(load); else stopPolling();
+    } catch (e) { view.querySelector("#err").textContent = e.message; }
+  };
+  load();
+}
+
+async function jobPage(id) {
+  if (!(await signedIn())) return needSignIn();
+  view.innerHTML = `<p class="err" id="err"></p><div id="body"><p class="muted">Loading…</p></div>`;
+  const load = async () => {
+    try {
+      const { job, video, result } = await api(`/jobs/${id}`);
+      const title = esc(video.title || "Untitled video");
+      if (!result) {
+        view.querySelector("#body").innerHTML = `<h1>${title}</h1><p class="badge">${esc(STATUS[job.status] || job.status)}</p>` +
+          (job.status === "failed" ? `<p class="err">${esc(job.error || "Unknown error")}</p>` : `<p class="muted">The report appears here when the audit finishes.</p>`) +
+          (job.project_id ? `<a class="btn" href="#/project/${esc(job.project_id)}">Back to project</a>` : "");
+        if (ACTIVE.includes(job.status)) poll(load); else stopPolling();
+        return;
+      }
+      stopPolling();
+      const p = result.payload, timed = p.timing === "segment";
+      view.querySelector("#body").innerHTML = `
+        <h1>Transcript audit</h1><p class="muted">${title}</p>
+        <div class="item ${p.timestamp_ready ? "ready" : "missing"}">
+          <strong>Script: ${timed ? "timed (caption level)" : "untimed (no timestamps)"}</strong>
+          <span>${p.segments} segments · ${Number(p.words).toLocaleString()} words</span>
+          ${timed && p.first_start != null ? `<span><code>${tc(p.first_start)} → ${tc(p.last_end)}</code></span>` : ""}
+          <div class="badge ${p.timestamp_ready ? "ready" : "missing"}">${p.timestamp_ready ? "Timestamps look consistent" : "Timestamps not usable yet"}</div>
+        </div>
+        ${p.issues.length ? `<h2>Findings</h2>` + p.issues.map(i => `<p>${i.level === "error" ? "✖" : "▫️"} ${esc(i.message)}</p>`).join("") : ""}
+        <div class="stage">Moment detection is not available yet, so no clips are generated. Timestamps come from your transcript file and are not frame-verified.</div>
+        <p style="margin-top:1rem">${job.project_id ? `<a class="btn" href="#/project/${esc(job.project_id)}">Back to project</a>` : ""}</p>`;
+    } catch (e) { view.querySelector("#err").textContent = e.message; view.querySelector("#body").innerHTML = ""; }
+  };
   load();
 }
 
 function route() {
+  stopPolling();
+  refreshWho();
   const hash = location.hash.replace(/^#\/?/, "");
+  const section = hash.startsWith("project/") ? "" : hash.startsWith("job/") ? "analysis" : hash;
   document.querySelectorAll("#nav a").forEach(a => {
     const h = a.getAttribute("href").replace(/^#\/?/, "");
-    const on = h === hash || (h === "" && hash.startsWith("project"));
-    on ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current");
+    h === section ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current");
   });
   if (hash === "login") return login();
   if (hash.startsWith("project/")) return project(hash.split("/")[1]);
-  if (STAGES[hash]) {
-    const [t, i, a] = STAGES[hash];
-    view.innerHTML = `<h1>${t}</h1><p>${i}</p><div class="stage">Arrives in ${a}.</div>`;
+  if (hash.startsWith("job/")) return jobPage(hash.split("/")[1]);
+  if (hash === "analysis") return analysisPage();
+  if (SOON[hash]) {
+    const [t, i] = SOON[hash];
+    view.innerHTML = `<h1>${t}</h1><p>${i}</p><div class="stage">Not available yet. Planned for a later version.</div>`;
     return;
   }
   dashboard();
 }
 
 (async () => {
-  const cfg = await (await fetch("/config")).json();
-  sb = supabase.createClient(cfg.supabase_url, cfg.supabase_anon_key);
+  try {
+    const cfg = await (await fetch("/config")).json();
+    sb = supabase.createClient(cfg.supabase_url, cfg.supabase_anon_key);
+  } catch {
+    view.innerHTML = `<h1>Can’t start</h1><p class="err">The app couldn’t load its configuration. Check the server is running and SUPABASE_URL / SUPABASE_ANON_KEY are set.</p>`;
+    return;
+  }
   window.addEventListener("hashchange", route);
-  if ("serviceWorker" in navigator) { /* offline support arrives in a later version */ }
   route();
 })();

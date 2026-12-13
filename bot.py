@@ -1,10 +1,12 @@
 """Telegram bot logic. Talks only to Service (never to the database), so Telegram and the
 website always see the same data and follow the same authorization rules."""
 import logging
+import secrets
 import time
 from collections import deque
 
 import ui
+import selfcheck
 from ratelimit import RateLimiter
 from service import ALLOWED_EXT, MAX_TRANSCRIPT_BYTES, ServiceError
 from tg import TelegramError
@@ -15,7 +17,8 @@ log = logging.getLogger("bot")
 
 class Bot:
     def __init__(self, svc, tg, web_url="", limiter=None):
-        self.svc, self.tg, self.web_url = svc, tg, web_url
+        self.svc, self.tg = svc, tg
+        self.web_url = web_url if ui.safe_url(web_url) else ""  # Telegram rejects other URL buttons
         self.limiter = limiter or RateLimiter()
         self.seen = deque(maxlen=500)  # Telegram can redeliver updates
 
@@ -27,18 +30,22 @@ class Bot:
                 return
             self.seen.append(uid)
         if "callback_query" in u:
-            self._guard(u["callback_query"].get("message", {}).get("chat", {}).get("id"), self.on_callback, u["callback_query"])
+            cq = u["callback_query"]
+            self._guard(cq.get("message", {}).get("chat", {}).get("id"), self.on_callback, cq, uid, (cq.get("from") or {}).get("id"))
         elif "message" in u:
-            self._guard(u["message"].get("chat", {}).get("id"), self.on_message, u["message"])
+            m = u["message"]
+            self._guard(m.get("chat", {}).get("id"), self.on_message, m, uid, (m.get("from") or {}).get("id"))
 
-    def _guard(self, chat_id, fn, arg):
+    def _guard(self, chat_id, fn, arg, update_id=None, tg_user=None):
         try:
             fn(arg)
         except ServiceError as exc:
             self._safe_send(chat_id, *ui.error(str(exc)))
-        except Exception:
-            log.exception("update failed")
-            self._safe_send(chat_id, *ui.error("Something went wrong on our side. Try again in a moment."))
+        except Exception as exc:
+            ref = secrets.token_hex(3)
+            log.exception("update failed ref=%s update_id=%s tg_user=%s handler=%s", ref, update_id, tg_user, fn.__name__)
+            _, msg = selfcheck.describe_error(exc, ref)
+            self._safe_send(chat_id, *ui.error(msg))
 
     def _safe_send(self, chat_id, text, kb=None):
         try:
@@ -90,9 +97,7 @@ class Bot:
     def _home(self, user, link):
         projects = self.svc.list_projects(user)
         ids = {p["id"] for p in projects}
-        vids = set()
-        for p in projects:
-            vids |= {l["video_id"] for l in self.svc.db.select("project_videos", {"project_id": p["id"]})}
+        vids = {l["video_id"] for l in self.svc.db.select("project_videos", in_=("project_id", list(ids)))}
         reports = len(self.svc.db.select("analysis_results", {"user_id": user}))
         stats = {"projects": len(ids), "videos": len(vids), "reports": reports}
         return ui.home(stats, self._active(user, link), self.web_url)

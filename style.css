@@ -45,3 +45,11 @@ button:disabled { opacity: .5; cursor: default; }
 .err { color: var(--warn); font-weight: 600; }
 .stage { border: 1px dashed var(--muted); border-radius: 6px; padding: 1rem; color: var(--muted); }
 @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; transition: none !important; } }
+
+.topline { display: flex; justify-content: space-between; align-items: center; padding-right: 1rem; }
+#who { font-size: .85rem; color: #BBD0E0; }
+#who a { color: #fff; }
+.nav a.soon { opacity: .6; }
+.nav small { margin-left: .35rem; font-size: .7rem; text-transform: uppercase; letter-spacing: .04em; }
+.ok { color: var(--ok); font-weight: 600; }
+.item.running { border-left-color: var(--signal); }

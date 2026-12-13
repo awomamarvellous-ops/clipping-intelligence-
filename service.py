@@ -5,7 +5,7 @@ import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from db import now_iso
+from db import now_iso, parse_ts
 from transcript import TranscriptError, parse_transcript
 from youtube import parse_video_id
 
@@ -139,7 +139,7 @@ class Service:
         self.get_project(user, project_id)
         ids = [l["video_id"] for l in self.db.select("project_videos", {"project_id": project_id})]
         videos = self.db.select("videos", in_=("id", ids), order="created_at")
-        txs = self.db.select("transcripts", {"user_id": user}, in_=("video_id", ids))
+        txs = self.db.select("transcripts", {"user_id": user}, in_=("video_id", ids), cols="video_id")
         jobs = self.db.select("analysis_jobs", {"user_id": user}, in_=("video_id", ids), order="created_at", desc=True)
         have = {t["video_id"] for t in txs}
         latest = {}
@@ -216,8 +216,14 @@ class Service:
                 return j, False
         mine = {p["id"] for p in self.db.select("projects", {"owner_id": user})}
         pid = next(l["project_id"] for l in self.db.select("project_videos", {"video_id": video_id}) if l["project_id"] in mine)
-        job = self.db.insert("analysis_jobs", {"user_id": user, "project_id": pid, "video_id": video_id,
-                                               "kind": "transcript_audit", "status": "received", "error": None})
+        try:
+            job = self.db.insert("analysis_jobs", {"user_id": user, "project_id": pid, "video_id": video_id,
+                                                   "kind": "transcript_audit", "status": "received", "error": None})
+        except Exception:  # a parallel request won the race (unique index): hand back its job
+            for j in self.db.select("analysis_jobs", {"user_id": user, "video_id": video_id}):
+                if j["status"] in ACTIVE:
+                    return j, False
+            raise
         self.db.update("analysis_jobs", {"id": job["id"]}, {"status": "validating"})
         if self.latest_transcript(user, video_id):
             job = self.db.update("analysis_jobs", {"id": job["id"]}, {"status": "queued"})[0]
@@ -260,6 +266,10 @@ class Service:
         return hashlib.sha256(token.encode()).hexdigest()
 
     def create_link_token(self, user):
+        live = [t for t in self.db.select("link_tokens", {"user_id": user, "used_at": None})
+                if parse_ts(t["expires_at"]) > self.clock()]
+        if len(live) >= 5:
+            raise ServiceError("You already have several unused link codes. Use the latest one or wait a few minutes.", 429)
         token = secrets.token_urlsafe(12)
         self.db.insert("link_tokens", {"token_hash": self._hash(token), "user_id": user, "used_at": None,
                                        "expires_at": (self.clock() + timedelta(seconds=LINK_TTL_SECONDS)).isoformat()})
@@ -274,7 +284,10 @@ class Service:
         if not claimed:
             return None
         row = claimed[0]
-        if datetime.fromisoformat(row["expires_at"]) < self.clock():
+        try:
+            if parse_ts(row["expires_at"]) < self.clock():
+                return None
+        except ValueError:
             return None
         existing = self.db.select("telegram_links", {"tg_user_id": tg_user_id})
         if existing:

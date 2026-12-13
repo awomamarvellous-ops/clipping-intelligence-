@@ -8,6 +8,7 @@ Callback data map (all <= 64 bytes):
   h:<page> history | st settings | sn toggle notify | sl:<s|m|l> clip length
   us / uc unlink ask / confirm | hp help | x cancel | noop"""
 from html import escape
+from urllib.parse import urlparse
 
 RULE = "▬" * 15
 BRAND = "🎬 <b>C L I P   I N T E L L I G E N C E</b>"
@@ -23,6 +24,17 @@ STATUS = {
     "failed": ("⚠️", "Failed", "Cut — something went wrong"),
 }
 LENGTHS = {"s": ("Short", "15–30s"), "m": ("Medium", "30–60s"), "l": ("Long", "60–90s")}
+
+
+def safe_url(url):
+    """Telegram only accepts public https URL buttons (no localhost, no private addresses)."""
+    try:
+        p = urlparse(url or "")
+    except ValueError:
+        return False
+    host = (p.hostname or "").lower()
+    private = host in ("localhost", "0.0.0.0") or host.startswith(("127.", "10.", "192.168.")) or host.endswith(".local")
+    return p.scheme == "https" and bool(host) and "." in host and not private
 
 
 def e(s):
@@ -93,8 +105,8 @@ def chunk(items, page):
 # ---------- entry ----------
 def welcome(deep_link_hint=""):
     t = (head("<i>Every great edit starts with the right moment.</i>")
-         + "\nI find the moments worth clipping in long-form video, with exact timestamps, "
-           "so you can cut the final story yourself.\n\n"
+         + "\nI keep your video research organised and check your transcripts so their timestamps can be trusted. "
+           "<i>Automatic moment detection is not available yet.</i>\n\n"
            "🔐 <b>First, link your account</b>\n"
            "1. Sign in on the website\n2. Tap <b>Link Telegram</b> on the dashboard\n"
            "3. Come back here and tap the link it gives you\n\n"
@@ -116,7 +128,7 @@ def home(stats, active, web_url=""):
             [B("🔗 Add videos", f"av:{active['id']}") if active else B("🔗 Add videos", "pl:0"),
              B("🎬 Analyse", f"am:{active['id']}") if active else B("🎬 Analyse", "pl:0")],
             [B("🗂 History", "h:0"), B("⚙️ Settings", "st")]]
-    if web_url:
+    if safe_url(web_url):
         rows.append([U("🌐 Open dashboard", web_url)])
     return t, rows
 
@@ -125,10 +137,11 @@ def help_screen():
     t = (head("❓ <b>HOW IT WORKS</b>") +
          "\n<b>1 · Slate</b> — paste YouTube links (many at once is fine)\n"
          "<b>2 · Script</b> — upload an .srt / .vtt / .txt transcript or paste the text\n"
-         "<b>3 · Roll</b> — tap Analyse; I’ll message you when it wraps\n\n"
+         "<b>3 · Audit</b> — tap Analyse to check the transcript’s timing and quality; I’ll message you when it finishes\n\n"
          "<code>/projects</code> · <code>/newproject</code> · <code>/addvideo</code>\n"
          "<code>/analyze</code> · <code>/history</code> · <code>/settings</code> · <code>/cancel</code>\n\n"
-         "<i>Timed files (.srt/.vtt) give real timestamps. Plain text has none, and I never invent them.</i>")
+         "<i>Timed files (.srt/.vtt) give real timestamps. Plain text has none, and I never invent them.\n"
+         "Finding clips automatically is not available yet.</i>")
     return t, [[B("🏠 Home", "m")]]
 
 
@@ -331,7 +344,8 @@ def history(jobs, page):
 
 def analyse_menu(p, videos):
     ready = [v for v in videos if v["status"] == "transcript_ready"]
-    t = head(f"🎬 <b>ANALYSE</b> · {e(short(p['name'], 40))}\n\n{len(ready)} of {len(videos)} reels have a script.")
+    t = head(f"🎬 <b>ANALYSE</b> · {e(short(p['name'], 40))}\n\n{len(ready)} of {len(videos)} reels have a script.\n"
+             "<i>This runs a transcript audit (timing and quality). Clip detection isn’t available yet.</i>")
     rows = [[B(f"🎬 Analyse all ready ({len(ready)})", f"aa:{p['id']}")]] if ready else []
     rows += [[B(f"🎬 {short(title_of(v), 38)}", f"an:{v['id']}")] for v in ready[:5]]
     rows.append([B("🎥 Reels", f"pv:{p['id']}:0"), B("🏠 Home", "m")])

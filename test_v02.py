@@ -572,8 +572,8 @@ class Security(unittest.TestCase):
     def test_webhook_secret(self):
         try:
             import main
-        except Exception as exc:
-            self.skipTest(f"cannot import main.py here ({type(exc).__name__}: needs fastapi/supabase installed)")
+        except (Exception, SystemExit) as exc:
+            self.skipTest(f"cannot import main.py here ({type(exc).__name__}: needs fastapi, supabase and a configured .env)")
         main.WEBHOOK_SECRET = "s3cret"
         self.assertTrue(main.valid_webhook_secret("s3cret"))
         self.assertFalse(main.valid_webhook_secret("wrong"))
