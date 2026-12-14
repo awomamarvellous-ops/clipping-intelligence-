@@ -7,7 +7,7 @@ log = logging.getLogger("tg")
 
 COMMANDS = [
     ("start", "Open the studio"), ("projects", "View your projects"), ("newproject", "Create a project"),
-    ("addvideo", "Add YouTube links"), ("analyze", "Analyse videos"), ("history", "Previous results"),
+    ("addvideo", "Add YouTube links"), ("analyze", "Analyse videos"), ("clips", "Your selected cuts"), ("history", "Previous results"),
     ("settings", "Preferences"), ("help", "How it works"),
 ]
 

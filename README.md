@@ -1,54 +1,70 @@
-# Clip Intelligence v0.3.1: repair and hardening release
+# Clip Intelligence v0.4: send a link, get clips
 
-v0.3 is an upgrade of v0.2 (baseline kept untouched). No v0.2 module was removed. Read AUDIT_v0.2.md first.
+Paste a public YouTube link (Telegram or website). The server transcribes it with Gemini, finds clip candidates
+with a small team of AI agents, checks every timestamp and score in code, and messages you when it's done.
+No transcript upload needed (upload is still the fallback). Built on v0.3.1; nothing removed.
 
-## v0.3.1 (found from your first real Render log)
-- SECURITY: v0.3 logged the Telegram bot token in plain text (httpx INFO lines print full URLs). Fixed three ways:
-  httpx logging silenced, a filter redacts tokens/keys in every log line and traceback, and values pasted into
-  Render are cleaned of stray spaces/quotes. If you ever pasted those logs anywhere, revoke the token (@BotFather, /revoke).
-- Your 403s: the secret key worked on the 8 new tables but was refused on the 6 original ones. v0.3 wrongly
-  called that "missing tables". Now it says "permission denied" and points to fix_permissions.sql.
-- /health re-checks the database every 30s, so fixing it shows up without a restart.
-  It now lists `database_problems`.
-- Run fix_permissions.sql in Supabase. It is also now step 0 of migration_v03.sql.
+## What's new
+- **Automatic transcription:** Gemini watches the public YouTube link itself in 10-minute slices (an official Google
+  feature; we never download video). Times are shifted to the whole video and sanity-checked.
+- **Agent team:** Scout (finds candidates) -> Judge (scores 7 weighted dimensions; the total is computed in code,
+  not by the AI) -> Hook writer (optional hook + title, rejected if it invents numbers). Quotes (first/last words)
+  come from the transcript, never from the AI. Fewer, better clips: below a score of 60 you get nothing.
+- **Telegram:** cut cards with timecodes, one-tap "Check start / Check end" links that open the video at that moment,
+  Select / Reject, copyable timestamps, a Library, an auto-process switch, and `/aicheck` to test your key.
+- **Website:** clip cards on the report page, Clip library page, Copy timestamps, auto-start checkbox, live status.
+- **Cost guard:** every AI call is logged (tokens, cost). Paid AI is blocked unless LLM_MONTHLY_BUDGET_USD > 0.
+- **Swappable AI:** one setting per agent role (AGENT_JUDGE=anthropic:claude-sonnet-5-5 etc). Transcribe stays on Gemini.
 
-## What changed in v0.3
-Fixed: post-linking Telegram failures (likely cause: unusable dashboard button), vague errors (now plain
-language plus a reference code), timestamp parsing, unsafe startup, duplicate jobs, outdated website labels.
-New: website Video analysis + report pages, "Analyse all ready", live job status, sign-out and clear sign-in
-flow, `selfcheck.py`, database permissions migration, 110 tests (was 62).
-Still NOT built: finding clips (moment detection), hooks, scoring, compilations, exports. Marked "soon".
+## Upgrade steps (in this order)
+1. Supabase SQL editor: run `migration_v04.sql` (safe to repeat).
+2. Get a free key: aistudio.google.com/apikey (sign in, "Create API key"). No billing needed for the free tier.
+3. Render > Environment: add `GEMINI_API_KEY` = that key. Leave `GEMINI_TIER=free` and `LLM_MONTHLY_BUDGET_USD=0`.
+   Optional: `GEMINI_MODEL` (default gemini-3.5-flash-lite). Keep your existing variables. Redeploy.
+4. Telegram: send `/aicheck`. You want a green check. If it says FAILED, the message names the cause.
+5. Paste a PUBLIC YouTube link to the bot. Wait for the notification.
+6. Check /health: it lists your configured AI roles.
 
-## Upgrading from v0.2 (do in this order)
-1. Supabase SQL editor: run migration_v02.sql again (safe to repeat; repairs missing tables/columns),
-   then migration_v03.sql. Then run the two verify queries at the bottom of migration_v03.sql.
-2. Replace your files with this folder (keep your .env). Add nothing new to .env.
-3. `python selfcheck.py`: it must say "Database: OK".
-4. `python -m unittest test_v02 test_v03 test_v031` then `uvicorn main:app --host 0.0.0.0 --port 8000`.
-5. In Telegram send /start. If linking previously failed, send /link again from the website's new code.
+## Honest limits (read these)
+- **Public videos only.** Private and unlisted videos can't be read by Gemini. The bot says so and falls back to
+  "upload a transcript" (the fallback still works and auto-resumes).
+- **AI transcripts are approximate:** wording may differ slightly and timestamps can be off by seconds. Every cut is
+  marked `low` confidence and unverified; cuts from your own .srt/.vtt are `medium`. Nothing is ever `high`
+  because that needs checking against real media. Use the Check start / Check end links before you edit.
+- **Free tier:** Google's docs say the YouTube feature is a free preview and that the free tier allows up to 8 hours of
+  YouTube video per day; pricing and limits "are likely to change". Request-per-minute/day limits for your model
+  aren't something I could confirm. Daily quota exhaustion shows as a clear message, never a silent failure.
+- Google's docs label the `generateContent` API "legacy" (the newer one is the Interactions API). It works today; if
+  Google retires it, only `llm.py` needs updating.
+- Free-tier data handling: I did not verify whether Google may use free-tier prompts to improve its products. Check
+  their terms before sending anything you consider sensitive. (Public videos only, so low risk.)
+- Clip quality is only as good as the model. My tests prove the logic with a scripted fake AI; they cannot prove
+  the real model picks good clips. Judge it on your first real videos.
+
+## Costs (estimates; assumptions: 1 hour video, about 100 tokens/second of video for transcription)
+| Setup | Per 1-hour video | Notes |
+|---|---|---|
+| Gemini free tier | $0 | capped by Google's free limits (8 h of YouTube video/day) |
+| Gemini 3.5 Flash-Lite paid | about $0.15 to $0.20 | most of it is transcription (about 360K input tokens) |
+| Claude Haiku 5.5 for scout/judge/hook only | about $0.01 for those steps | transcription stays on Gemini |
+| Claude Sonnet 5.5 for the judge only | roughly $0.10 for that step | best judging quality |
+Prices used: Haiku 5.5 $0.10/$0.50, Sonnet 5.5 $2/$10, Gemini 3.5 Flash-Lite $0.30/$2.50 per million tokens
+(input/output), as published when I looked. Hosting stays $0 on Render free (it sleeps when idle).
 
 ## Files
-main.py (server) · service.py (all rules + authorization) · bot.py · ui.py (cinematic screens) · tg.py ·
-pipeline.py · jobs.py · selfcheck.py · db.py · youtube.py · transcript.py · ratelimit.py ·
-index.html app.js style.css manifest.json icon.svg · schema.sql migration_v02.sql migration_v03.sql ·
-test_v02.py test_v03.py test_v031.py · fix_permissions.sql · AUDIT_v0.2.md
+main.py service.py bot.py ui.py tg.py pipeline.py jobs.py selfcheck.py db.py youtube.py transcript.py ratelimit.py
+**llm.py** (providers, cost guard) **transcribe.py** (auto transcripts) **agents.py** (Scout/Judge/Hook)
+index.html app.js style.css manifest.json icon.svg
+schema.sql migration_v02.sql migration_v03.sql **migration_v04.sql** fix_permissions.sql
+test_v02.py test_v03.py test_v031.py **test_v04.py** AUDIT_v0.2.md
 
-## First-time setup (Android friendly)
-Same as v0.2: @BotFather /newbot -> Supabase project (run schema.sql, migration_v02.sql, migration_v03.sql;
-enable email sign-in) -> private GitHub repo -> Codespace -> copy .env.example to .env, fill it in ->
-`python selfcheck.py` -> `uvicorn main:app --host 0.0.0.0 --port 8000`. Make port 8000 public and put that
-https URL in PUBLIC_URL. SUPABASE_SECRET_KEY must be the secret / service_role key, never the anon key.
-YOUTUBE_API_KEY stays optional (key-free mode uses oEmbed, then unverified manual titles).
-Python 3.10 or newer.
-
-## Verified vs not verified
-Verified by automated tests in this environment (110 run, 109 passed, 1 skipped): all logic in service, bot,
-ui, tg payloads, pipeline, selfcheck, parsing, authorization and isolation, regression of every audit item.
-NOT verified (no network, no pip here): real Telegram delivery, real Supabase queries (SupabaseDB adapter),
-main.py and its endpoints (syntax-checked only; the webhook-secret test is the 1 skip), sb_secret_ key
-acceptance by supabase-py, oEmbed live behaviour, the website in a real browser, and migration SQL execution
-(read carefully, never executed).
-
-## Costs
-Still $0: Telegram, Supabase free tier, Codespaces free allowance. No paid service added. Free-tier limits
-(Codespaces idle stop, Supabase pause after inactivity) can take the bot offline; verify current terms.
+## Verified vs NOT verified
+Verified by 178 automated tests (177 passed, 1 skipped: it needs FastAPI): request shapes for Gemini/Anthropic,
+error classification and retries, transcription slicing and timestamp normalisation, agent validation and scoring,
+the full link-to-clips flow, fallbacks, budget guard, decisions/library, authorization and isolation, Telegram
+screens (button limits, escaping), config checks.
+NOT verified (no network here): any real Gemini or Anthropic call, real YouTube video reading, real Telegram, real
+Supabase, main.py endpoints (syntax-checked), the migration SQL (never executed), the website in a browser,
+and whether the REST field names I used (fileData, videoMetadata, startOffset) behave exactly as documented.
+`/aicheck` and your first real link are the real tests. If anything fails, the message includes a ref code and
+the reason; send me that text.

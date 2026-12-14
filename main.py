@@ -32,6 +32,7 @@ from pydantic import BaseModel
 from bot import Bot, poll_forever
 from db import SupabaseDB
 from jobs import JobRunner
+from llm import build_roles
 from ratelimit import RateLimiter
 from service import MAX_TRANSCRIPT_BYTES, Service, ServiceError
 from tg import Telegram
@@ -46,6 +47,8 @@ from supabase import create_client  # noqa: E402
 
 client = create_client(os.environ.get("SUPABASE_URL", ""), SECRET_KEY)
 svc = Service(SupabaseDB(client), MetadataResolver(os.getenv("YOUTUBE_API_KEY")))  # key is optional
+svc.roles = build_roles(os.environ)  # empty = AI not configured; the app still works without it
+svc.budget_usd = float(os.getenv("LLM_MONTHLY_BUDGET_USD") or 0)  # paid AI is blocked unless you raise this
 runner = JobRunner(svc)
 svc.enqueue = runner.enqueue
 
@@ -119,7 +122,8 @@ def health():
     return {"ok": not DB_GAPS, "version": "0.3.1", "database": "ok" if not DB_GAPS else "problems",
             "database_problems": DB_GAPS,
             "telegram": bool(bot), "telegram_mode": MODE if bot else None,
-            "youtube_api_key": bool(os.getenv("YOUTUBE_API_KEY"))}
+            "youtube_api_key": bool(os.getenv("YOUTUBE_API_KEY")),
+            "ai": {role: llm.label() for role, llm in svc.roles.items()}, "monthly_budget_usd": svc.budget_usd}
 
 
 @app.exception_handler(Exception)
@@ -139,6 +143,11 @@ class NewProject(BaseModel):
 
 class AddVideos(BaseModel):
     urls: list[str]
+    auto: bool = True  # start transcription + clip search automatically (needs AI configured)
+
+
+class Decision(BaseModel):
+    decision: str
 
 
 @app.post("/projects")
@@ -153,7 +162,10 @@ def list_projects(user: str = Depends(current_user)):
 
 @app.post("/projects/{project_id}/videos")
 def add_videos(project_id: str, body: AddVideos, user: str = Depends(current_user)):
-    return run(svc.add_videos, user, project_id, body.urls)
+    results = run(svc.add_videos, user, project_id, body.urls)
+    if body.auto:
+        svc.auto_start(user, results)  # adds "job" to each started result; never repeats finished work
+    return results
 
 
 @app.get("/projects/{project_id}/videos")
@@ -189,7 +201,29 @@ def jobs(user: str = Depends(current_user)):
 @app.get("/jobs/{job_id}")
 def job(job_id: str, user: str = Depends(current_user)):
     j = run(svc.get_job, user, job_id)
-    return {"job": j, "video": run(svc.get_video, user, j["video_id"]), "result": svc.get_result(user, job_id)}
+    return {"job": j, "video": run(svc.get_video, user, j["video_id"]), "result": svc.get_result(user, job_id),
+            "clips": svc.list_clips(user, j["video_id"])}
+
+
+@app.get("/videos/{video_id}/clips")
+def video_clips(video_id: str, user: str = Depends(current_user)):
+    return run(svc.list_clips, user, video_id)
+
+
+@app.post("/clips/{clip_id}/decision")
+def clip_decision(clip_id: str, body: Decision, user: str = Depends(current_user)):
+    return run(svc.decide, user, clip_id, body.decision)
+
+
+@app.get("/clips")
+def clip_library(decision: str = "selected", user: str = Depends(current_user)):
+    return svc.library(user, decision)
+
+
+@app.get("/usage")
+def usage(user: str = Depends(current_user)):
+    from llm import Meter
+    return {"month_spend_usd": round(Meter(svc.db, user, None, svc.budget_usd).month_spend(), 4), "budget_usd": svc.budget_usd}
 
 
 # ---------- Telegram ----------
@@ -226,7 +260,8 @@ def _file(name, media=None):
 
 @app.get("/config")
 def config():
-    return {"supabase_url": os.getenv("SUPABASE_URL", ""), "supabase_anon_key": os.getenv("SUPABASE_ANON_KEY", "")}
+    return {"supabase_url": os.getenv("SUPABASE_URL", ""), "supabase_anon_key": os.getenv("SUPABASE_ANON_KEY", ""),
+            "ai": bool(svc.roles)}
 
 
 @app.get("/")

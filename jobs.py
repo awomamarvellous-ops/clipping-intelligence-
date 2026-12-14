@@ -19,7 +19,8 @@ class JobRunner:
     def process(self, job_id: str):
         try:
             job = pipeline.run_job(self.svc, job_id)
-            if job and job["status"] in ("completed", "failed") and self.on_done:
+            if job and self.on_done and (job["status"] in ("completed", "failed")
+                                         or (job["status"] == "waiting_for_transcript" and job.get("error"))):
                 self.on_done(job_id)
         except Exception:
             log.exception("job %s crashed", job_id)

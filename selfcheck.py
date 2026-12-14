@@ -9,14 +9,14 @@ import secrets
 import traceback
 
 TABLES = ["projects", "creators", "videos", "project_videos", "transcripts", "moments", "telegram_links",
-          "link_tokens", "analysis_jobs", "analysis_results", "clip_recommendations", "editorial_decisions",
+          "link_tokens", "llm_usage", "analysis_jobs", "analysis_results", "clip_recommendations", "editorial_decisions",
           "compilations", "compilation_items"]
 # columns that migration_v02.sql added; a missing one makes inserts fail
-REQUIRED_COLUMNS = {"videos": "channel_name,metadata_source", "transcripts": "user_id,provenance"}
+REQUIRED_COLUMNS = {"videos": "channel_name,metadata_source", "transcripts": "user_id,provenance", "clip_recommendations": "details"}
 
 
 CLEAN_KEYS = ["SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_SECRET_KEY", "SUPABASE_SERVICE_KEY", "YOUTUBE_API_KEY",
-              "TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_USERNAME", "TELEGRAM_WEBHOOK_SECRET", "PUBLIC_URL", "TELEGRAM_MODE"]
+              "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_MODEL", "GEMINI_TIER", "LLM_PROVIDER", "LLM_MONTHLY_BUDGET_USD", "TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_USERNAME", "TELEGRAM_WEBHOOK_SECRET", "PUBLIC_URL", "TELEGRAM_MODE"]
 
 
 def clean_env(env) -> None:
@@ -29,6 +29,8 @@ def clean_env(env) -> None:
 
 _SECRET_PATTERNS = [(re.compile(r"bot\d{6,}:[A-Za-z0-9_-]{20,}"), "bot<redacted>"),
                     (re.compile(r"sb_secret_[A-Za-z0-9_-]+"), "sb_secret_<redacted>"),
+                    (re.compile(r"AIza[0-9A-Za-z_-]{20,}"), "<google key redacted>"),
+                    (re.compile(r"sk-ant-[A-Za-z0-9_-]{10,}"), "<anthropic key redacted>"),
                     (re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}"), "<jwt redacted>")]
 
 
@@ -89,6 +91,25 @@ def check_env(env) -> tuple[list[str], list[str]]:
         if (env.get("TELEGRAM_MODE") or "polling") == "webhook":
             if not (env.get("PUBLIC_URL") or "").startswith("https://") or not env.get("TELEGRAM_WEBHOOK_SECRET"):
                 problems.append("TELEGRAM_MODE=webhook needs an https:// PUBLIC_URL and a TELEGRAM_WEBHOOK_SECRET.")
+    try:
+        budget = float(env.get("LLM_MONTHLY_BUDGET_USD") or 0)
+        if budget < 0:
+            raise ValueError
+    except ValueError:
+        budget = 0
+        problems.append("LLM_MONTHLY_BUDGET_USD must be a number like 0 or 5.")
+    provider = (env.get("LLM_PROVIDER") or ("gemini" if env.get("GEMINI_API_KEY") else "")).lower()
+    if provider == "anthropic" and not env.get("ANTHROPIC_API_KEY"):
+        problems.append("LLM_PROVIDER=anthropic needs ANTHROPIC_API_KEY.")
+    if provider and provider not in ("gemini", "anthropic"):
+        problems.append("LLM_PROVIDER must be gemini or anthropic.")
+    if not env.get("GEMINI_API_KEY"):
+        warnings.append("GEMINI_API_KEY is empty: automatic transcription and clip finding are OFF (links still work; "
+                        "you upload transcripts by hand).")
+    elif (env.get("GEMINI_TIER") or "free").lower() == "paid" and budget == 0:
+        warnings.append("GEMINI_TIER=paid but LLM_MONTHLY_BUDGET_USD is 0: paid AI calls will be refused.")
+    if provider == "anthropic" and budget == 0:
+        warnings.append("Anthropic is billed, but LLM_MONTHLY_BUDGET_USD is 0: those calls will be refused until you raise it.")
     pub = (env.get("PUBLIC_URL") or "").strip()
     if pub and not pub.startswith("https://"):
         warnings.append("PUBLIC_URL isn't https://, so the bot will hide its 'Open dashboard' button (Telegram rejects it).")
@@ -158,7 +179,27 @@ def describe_error(exc, ref=None) -> tuple[int, str]:
     return 500, f"Something went wrong on our side. Try again in a moment. (ref {ref})"
 
 
+def llm_selftest(env) -> list[str]:
+    """Tiny real call per configured AI role. Needs network: run it on your server (python selfcheck.py --llm)."""
+    from llm import LLMError, build_roles
+    roles, out = build_roles(env), []
+    if not roles:
+        return ["No AI configured (set GEMINI_API_KEY)."]
+    seen = {}
+    for role, llm in roles.items():
+        key = (llm.provider, llm.model)
+        if key not in seen:
+            try:
+                res = llm.generate("Reply with exactly one word.", "Say OK.", json_mode=False, max_tokens=20)
+                seen[key] = f"works ({res.tokens_in}+{res.tokens_out} tokens)"
+            except LLMError as exc:
+                seen[key] = f"FAILED [{exc.kind}]: {redact(str(exc))}"
+        out.append(f"{role:11s} {llm.label():45s} {seen[key]}")
+    return out
+
+
 if __name__ == "__main__":
+    import sys
     from dotenv import load_dotenv
     load_dotenv()
     clean_env(os.environ)
@@ -174,5 +215,8 @@ if __name__ == "__main__":
     sec = os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_SERVICE_KEY")
     gaps = missing_tables(SupabaseDB(create_client(os.environ["SUPABASE_URL"], sec)))
     print("Database: OK" if not gaps else "Database PROBLEMS:\n  - " + "\n  - ".join(gaps) + "\n" + gap_advice(gaps))
+    if "--llm" in sys.argv:
+        print("AI self-test:")
+        print("\n".join("  " + line for line in llm_selftest(os.environ)))
     print("YouTube API key:", "set" if os.getenv("YOUTUBE_API_KEY") else "not set (zero-payment mode, fine)")
     print("Telegram bot:", "configured" if os.getenv("TELEGRAM_BOT_TOKEN") else "not configured")

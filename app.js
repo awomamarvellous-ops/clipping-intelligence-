@@ -12,17 +12,16 @@ const tc = s => {
   return `${p2(h)}:${p2(m)}:${p2(x)}.${String(ms % 1000).padStart(3, "0")}`;
 };
 const STATUS = { received: "Received", validating: "Validating", waiting_for_transcript: "Waiting for transcript",
-  queued: "Queued", analysing: "Analysing", completed: "Completed", failed: "Failed" };
-const ACTIVE = ["received", "validating", "queued", "analysing"];
+  queued: "Queued", transcribing: "Transcribing", analysing: "Analysing", completed: "Completed", failed: "Failed" };
+const ACTIVE = ["received", "validating", "queued", "transcribing", "analysing"];
 const SOON = {
   discover: ["Discover", "Search topics, creators and videos worth investigating."],
   multi: ["Multi-video research", "Find related, contrasting and building moments across sources."],
-  library: ["Clip library", "Selected moments with source and timestamps."],
   collections: ["Collections", "Order moments from several videos into a compilation."],
   export: ["Export centre", "CapCut editing briefs, timestamp sheets and subtitles."],
 };
 
-let sb, pollTimer = null;
+let sb, pollTimer = null, AI = false;
 const stopPolling = () => { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } };
 const poll = fn => { stopPolling(); pollTimer = setInterval(fn, 4000); };
 
@@ -39,6 +38,62 @@ async function api(path, init = {}) {
     throw new Error(err.detail || `Request failed (${res.status})`);
   }
   return res.json();
+}
+
+const ytAt = (v, s) => `https://youtu.be/${encodeURIComponent(v.youtube_id)}?t=${Math.floor(s)}`;
+
+function clipCard(c, video) {
+  const dims = Object.entries(c.dimensions || {}).map(([k, v]) => `${esc(k)} ${Math.round(v)}`).join(" · ");
+  const weak = (c.weaknesses || []).map(w => esc(w.replace(/_/g, " "))).join(", ");
+  const copy = `${c.title}\nStart ${tc(c.start)}\nEnd   ${tc(c.end)}\nLength ${c.duration.toFixed(1)}s\n${ytAt(video, c.start)}`;
+  return `<div class="item ${c.decision === "selected" ? "ready" : ""}" data-clip="${esc(c.id)}" data-dec="${esc(c.decision || "")}">
+    <strong>${esc(c.title)}</strong>
+    <span><code>${tc(c.start)} → ${tc(c.end)}</code> · ${c.duration.toFixed(1)}s · score <b>${Math.round(c.total)}</b>/100</span>
+    ${c.hook ? `<span class="muted">Hook (optional suggestion): ${esc(c.hook)}</span>` : ""}
+    <span class="muted">Opens: “${esc(c.first_words)}…” · Ends: “…${esc(c.last_words)}”</span>
+    ${c.rationale ? `<span>${esc(c.rationale)}</span>` : ""}
+    <span class="muted">${esc(dims)}</span>
+    ${weak ? `<span class="badge missing">${weak}</span>` : ""}
+    <span class="muted">Timestamps: ${esc(c.confidence)} · ${esc(c.confidence_note)}</span>
+    <div class="row" style="margin-top:.4rem">
+      <a class="btn" href="${ytAt(video, c.start)}" target="_blank" rel="noopener">▶ Check start</a>
+      <a class="btn secondary" href="${ytAt(video, Math.max(0, c.end - 8))}" target="_blank" rel="noopener">⏮ Check end</a>
+      <button class="secondary copy" data-t="${esc(copy)}">Copy timestamps</button>
+      <button class="secondary dec" data-d="selected">${c.decision === "selected" ? "Selected ✓" : "Select"}</button>
+      <button class="secondary dec" data-d="rejected">${c.decision === "rejected" ? "Rejected ✓" : "Reject"}</button>
+    </div></div>`;
+}
+
+function wireClips(root, reload, errEl) {
+  root.querySelectorAll(".copy").forEach(b => b.onclick = async () => {
+    try { await navigator.clipboard.writeText(b.dataset.t); b.textContent = "Copied ✓"; }
+    catch { b.textContent = "Copy failed"; }
+  });
+  root.querySelectorAll(".dec").forEach(b => b.onclick = async () => {
+    const card = b.closest("[data-clip]"), want = b.dataset.d;
+    b.disabled = true;
+    try {
+      await api(`/clips/${card.dataset.clip}/decision`, { method: "POST", body: JSON.stringify({ decision: card.dataset.dec === want ? "none" : want }) });
+      reload();
+    } catch (e) { errEl.textContent = e.message; b.disabled = false; }
+  });
+}
+
+async function libraryPage() {
+  if (!(await signedIn())) return needSignIn();
+  view.innerHTML = `<h1>Clip library</h1><p class="muted">Cuts you selected. Check each start with the ▶ link before you edit.</p>
+    <p class="err" id="err"></p><div id="list"><p class="muted">Loading…</p></div>`;
+  const err = view.querySelector("#err");
+  const load = async () => {
+    try {
+      const items = await api("/clips?decision=selected");
+      const box = view.querySelector("#list");
+      box.innerHTML = items.length ? items.map(c => `<p class="muted" style="margin:.8rem 0 .2rem">${esc(c.video.title || "Untitled video")}</p>` + clipCard(c, c.video)).join("")
+        : `<p class="muted">Nothing selected yet. Open a finished analysis and tap Select on the cuts you want.</p>`;
+      wireClips(box, load, err);
+    } catch (e) { err.textContent = e.message; view.querySelector("#list").innerHTML = ""; }
+  };
+  load();
 }
 
 async function signedIn() { return !!(await sb.auth.getSession()).data.session; }
@@ -129,6 +184,7 @@ async function project(id) {
     <h1>Add videos</h1>
     <p class="muted">Paste one or more YouTube links. Optional title: <code>link | My title</code> (marked unverified).</p>
     <textarea id="urls" placeholder="https://www.youtube.com/watch?v=…"></textarea>
+    ${AI ? `<label class="muted"><input type="checkbox" id="auto" checked style="width:auto"> Start automatically: AI transcribes and finds clips (public videos only)</label>` : `<p class="muted">AI isn’t set up on this server, so you’ll add transcripts by hand.</p>`}
     <div class="row" style="margin:.75rem 0"><button id="add" disabled>Add videos</button><button id="all" class="secondary">Analyse all ready</button></div>
     <p class="err" id="err"></p><div id="results"></div>
     <h2>Videos in this project</h2><div id="videos"></div>`;
@@ -146,13 +202,13 @@ async function project(id) {
           <strong>${esc(v.title || "Untitled video")}</strong>
           <span class="muted">${esc(v.channel_name || "")}${v.duration_seconds ? " · " + fmt(v.duration_seconds) : ""}</span>
           ${v.metadata_source === "manual" ? `<span class="badge missing">Unverified title (entered manually)</span>` : ""}
-          <div class="badge ${ready ? "ready" : "missing"}">${ready ? "Transcript ready" : "Can’t analyse yet: no transcript"}</div>
-          ${st ? `<div class="muted">Analysis: ${esc(STATUS[st] || st)}${st === "failed" && job.error ? " · " + esc(job.error) : ""}</div>` : ""}
+          <div class="badge ${running ? "" : ready ? "ready" : "missing"}">${running ? "Working: " + esc(STATUS[st]) + "…" : ready ? "Transcript ready" : "Can’t analyse yet: no transcript"}</div>
+          ${st ? `<div class="muted">Analysis: ${esc(STATUS[st] || st)}${(st === "failed" || st === "waiting_for_transcript") && job.error ? " · " + esc(job.error) : ""}</div>` : ""}
           <div class="row" style="margin-top:.4rem">
           ${st === "completed" ? `<a class="btn" href="#/job/${esc(job.id)}">View report</a>` : ""}
           ${ready && !running ? `<button class="analyse secondary" data-id="${esc(v.id)}">${st === "completed" ? "Re-run audit" : "Analyse"}</button>` : ""}
           </div>
-          ${ready ? "" : `<details data-id="${esc(v.id)}"><summary>Add transcript</summary>
+          ${ready || running ? "" : `<details data-id="${esc(v.id)}"><summary>Add transcript</summary>
             <p class="muted">Upload an .srt, .vtt or .txt file, or paste the transcript. Files with timings give the most accurate timestamps.</p>
             <input type="file" accept=".srt,.vtt,.txt">
             <textarea placeholder="Or paste transcript text" style="margin-top:.5rem"></textarea>
@@ -189,7 +245,7 @@ async function project(id) {
   add.onclick = async () => {
     add.disabled = true; add.textContent = "Checking…"; err.textContent = "";
     try {
-      const res = await api(`/projects/${id}/videos`, { method: "POST", body: JSON.stringify({ urls: [urls.value] }) });
+      const res = await api(`/projects/${id}/videos`, { method: "POST", body: JSON.stringify({ urls: [urls.value], auto: AI && view.querySelector("#auto").checked }) });
       view.querySelector("#results").innerHTML =
         res.filter(r => !r.ok).map(r => `<p class="err">${esc(r.url)}: ${esc(r.reason)}</p>`).join("") +
         (res.some(r => r.reused) ? `<p class="muted">Some videos were already researched, so their saved data was reused.</p>` : "");
@@ -234,7 +290,7 @@ async function jobPage(id) {
   view.innerHTML = `<p class="err" id="err"></p><div id="body"><p class="muted">Loading…</p></div>`;
   const load = async () => {
     try {
-      const { job, video, result } = await api(`/jobs/${id}`);
+      const { job, video, result, clips } = await api(`/jobs/${id}`);
       const title = esc(video.title || "Untitled video");
       if (!result) {
         view.querySelector("#body").innerHTML = `<h1>${title}</h1><p class="badge">${esc(STATUS[job.status] || job.status)}</p>` +
@@ -246,7 +302,7 @@ async function jobPage(id) {
       stopPolling();
       const p = result.payload, timed = p.timing === "segment";
       view.querySelector("#body").innerHTML = `
-        <h1>Transcript audit</h1><p class="muted">${title}</p>
+        <h1>Analysis report</h1><p class="muted">${title}</p>
         <div class="item ${p.timestamp_ready ? "ready" : "missing"}">
           <strong>Script: ${timed ? "timed (caption level)" : "untimed (no timestamps)"}</strong>
           <span>${p.segments} segments · ${Number(p.words).toLocaleString()} words</span>
@@ -254,8 +310,15 @@ async function jobPage(id) {
           <div class="badge ${p.timestamp_ready ? "ready" : "missing"}">${p.timestamp_ready ? "Timestamps look consistent" : "Timestamps not usable yet"}</div>
         </div>
         ${p.issues.length ? `<h2>Findings</h2>` + p.issues.map(i => `<p>${i.level === "error" ? "✖" : "▫️"} ${esc(i.message)}</p>`).join("") : ""}
-        <div class="stage">Moment detection is not available yet, so no clips are generated. Timestamps come from your transcript file and are not frame-verified.</div>
+        ${p.transcript && p.transcript.approximate ? `<p class="badge missing">Transcript made by AI: wording and timestamps are approximate.</p>` : ""}
+        ${((p.transcript && p.transcript.notes) || []).map(n => `<p class="muted">▫️ ${esc(n)}</p>`).join("")}
+        <h2>Cuts (${clips.length})</h2>
+        ${clips.length ? clips.map(c => clipCard(c, video)).join("")
+          : `<div class="stage">${{ ok: "No clip met the quality bar. Better none than mediocre ones.", needs_timed_transcript: "No clips: this transcript has no timestamps.",
+              timestamps_unusable: "No clips: the timestamps failed the checks above." }[p.clip_engine] || "No clips were generated: AI isn’t set up on this server."}</div>`}
+        <p class="muted">Timestamps are not frame-verified. Use the ▶ links to check each cut.</p>
         <p style="margin-top:1rem">${job.project_id ? `<a class="btn" href="#/project/${esc(job.project_id)}">Back to project</a>` : ""}</p>`;
+      wireClips(view.querySelector("#body"), load, view.querySelector("#err"));
     } catch (e) { view.querySelector("#err").textContent = e.message; view.querySelector("#body").innerHTML = ""; }
   };
   load();
@@ -274,6 +337,7 @@ function route() {
   if (hash.startsWith("project/")) return project(hash.split("/")[1]);
   if (hash.startsWith("job/")) return jobPage(hash.split("/")[1]);
   if (hash === "analysis") return analysisPage();
+  if (hash === "library") return libraryPage();
   if (SOON[hash]) {
     const [t, i] = SOON[hash];
     view.innerHTML = `<h1>${t}</h1><p>${i}</p><div class="stage">Not available yet. Planned for a later version.</div>`;
@@ -286,6 +350,7 @@ function route() {
   try {
     const cfg = await (await fetch("/config")).json();
     sb = supabase.createClient(cfg.supabase_url, cfg.supabase_anon_key);
+    AI = !!cfg.ai;
   } catch {
     view.innerHTML = `<h1>Can’t start</h1><p class="err">The app couldn’t load its configuration. Check the server is running and SUPABASE_URL / SUPABASE_ANON_KEY are set.</p>`;
     return;

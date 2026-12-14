@@ -5,7 +5,7 @@ issues). It does NOT detect moments or recommend clips; that engine is not imple
 Clip bounds validation and segment snapping are implemented so v0.3 has a verified base."""
 from db import now_iso
 
-ENGINE, VERSION = "transcript_audit", "0.2"
+ENGINE, VERSION = "transcript_audit", "0.4"
 LARGE_GAP, OVERLAP_TOL, DURATION_TOL = 60.0, 0.25, 2.0
 
 
@@ -53,6 +53,8 @@ def audit_transcript(tx: dict, duration: int | None = None) -> dict:
         issues.append(_issue("warning", "beyond_duration",
                              f"Transcript runs {prev_end - duration:.0f}s past the video's length. "
                              "It may belong to a different upload or cut."))
+    if duration and duration - prev_end > max(120, 0.1 * duration):
+        issues.append(_issue("warning", "ends_early", f"The transcript stops {duration - prev_end:.0f}s before the video ends."))
     out["issue_counts"] = {lv: sum(1 for x in issues if x["level"] == lv) for lv in ("error", "warning", "info")}
     del issues[50:]
     out["timestamp_ready"] = out["issue_counts"]["error"] == 0
@@ -88,24 +90,75 @@ def validate_clip_bounds(start, end, tx: dict, duration=None, min_len=5.0, max_l
     return {"ok": not any(i["level"] == "error" for i in issues), "issues": issues, "snapped": snapped}
 
 
+def _set(db, job_id, **vals):
+    return db.update("analysis_jobs", {"id": job_id}, vals)[0]
+
+
 def run_job(svc, job_id: str):
-    """Claim a queued job, run the audit, store the result. Safe to call twice."""
+    """Claim a queued job and run the whole flow: (auto-transcribe) -> audit -> find clips -> store.
+    Safe to call twice. Every path ends in a visible state; a transcript, once saved, is never lost."""
+    from llm import LLMError
     db = svc.db
-    claimed = db.update("analysis_jobs", {"id": job_id, "status": "queued"},
-                        {"status": "analysing", "started_at": now_iso()})
+    claimed = db.update("analysis_jobs", {"id": job_id, "status": "queued"}, {"status": "analysing", "started_at": now_iso()})
     if not claimed:
         return None
     job = claimed[0]
+    user, vid = job["user_id"], job["video_id"]
+    brain, notes, source_note = svc.make_brain(user, job_id), [], None
     try:
-        tx = svc.latest_transcript(job["user_id"], job["video_id"])
-        if not tx:
-            return db.update("analysis_jobs", {"id": job_id}, {"status": "waiting_for_transcript"})[0]
-        video = db.select("videos", {"id": job["video_id"]})[0]
-        result = audit_transcript(tx, video.get("duration_seconds"))
-        db.insert("analysis_results", {"job_id": job_id, "user_id": job["user_id"], "video_id": job["video_id"],
-                                       "engine": ENGINE, "engine_version": VERSION, "payload": result})
-        return db.update("analysis_jobs", {"id": job_id}, {"status": "completed", "finished_at": now_iso()})[0]
+        video = db.select("videos", {"id": vid})[0]
+        tx = svc.latest_transcript(user, vid)
+
+        # 1. no usable (timed) transcript: let the AI watch the public video and transcribe it
+        if (tx is None or tx["timing"] != "segment") and brain and brain.has("transcribe"):
+            from transcribe import transcribe_video
+            _set(db, job_id, status="transcribing")
+            try:
+                res = transcribe_video(brain, video["url"], video.get("duration_seconds"))
+                llm = brain.roles["transcribe"]
+                tx = svc.save_auto_transcript(user, vid, res, llm.provider, llm.model)
+                notes += res["notes"]
+            except LLMError as exc:
+                if exc.kind in ("budget", "quota", "rate_limit") and tx is None:
+                    return _set(db, job_id, status="failed", error=str(exc)[:300], finished_at=now_iso())
+                if tx is None:
+                    return _set(db, job_id, status="waiting_for_transcript",
+                                error=f"Couldn't transcribe automatically: {exc}"[:300])
+                notes.append(f"Couldn't get timestamps automatically ({exc}); using your untimed transcript.")
+            _set(db, job_id, status="analysing")
+        if tx is None:
+            return _set(db, job_id, status="waiting_for_transcript", error=None)
+
+        # 2. audit what we have
+        payload = audit_transcript(tx, video.get("duration_seconds"))
+        prov = tx.get("provenance") or {}
+        payload["transcript"] = {"source": tx.get("source"), "approximate": bool(prov.get("approximate")),
+                                 "complete": prov.get("complete"), "notes": notes + list(prov.get("warnings") or [])}
+        clips, clip_engine = [], "not_configured"
+
+        # 3. find clips (only on a trustworthy timed transcript)
+        if brain and brain.has("scout", "judge"):
+            if tx["timing"] != "segment":
+                clip_engine = "needs_timed_transcript"
+            elif not payload["timestamp_ready"]:
+                clip_engine = "timestamps_unusable"
+            else:
+                from agents import find_clips
+                length = svc.user_prefs(user).get("clip_length", "m")
+                tx_for_ai = {**tx, "source": tx.get("source")}
+                try:
+                    out = find_clips(brain, tx_for_ai, video.get("duration_seconds"), length)
+                except LLMError as exc:
+                    payload["llm"] = brain.meter.summary()
+                    return _set(db, job_id, status="failed", error=f"Clip search failed: {exc}"[:300], finished_at=now_iso())
+                clips, clip_engine = out["clips"], "ok"
+                payload["agent_stats"], payload["transcript"]["notes"] = out["stats"], payload["transcript"]["notes"] + out["notes"]
+        payload["clip_engine"], payload["clip_count"] = clip_engine, len(clips)
+        if brain:
+            payload["llm"] = brain.meter.summary()
+        result = db.insert("analysis_results", {"job_id": job_id, "user_id": user, "video_id": vid, "engine": "full_analysis",
+                                                "engine_version": VERSION, "payload": payload})
+        svc.store_clips(user, vid, result["id"], clips)
+        return _set(db, job_id, status="completed", error=None, finished_at=now_iso())
     except Exception as exc:  # job must always end in a visible state
-        return db.update("analysis_jobs", {"id": job_id},
-                         {"status": "failed", "error": f"{type(exc).__name__}: {exc}"[:300],
-                          "finished_at": now_iso()})[0]
+        return _set(db, job_id, status="failed", error=f"{type(exc).__name__}: {exc}"[:300], finished_at=now_iso())

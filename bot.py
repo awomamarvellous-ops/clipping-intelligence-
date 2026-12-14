@@ -64,6 +64,10 @@ class Bot:
                 pass
         self.tg.send(chat_id, text, kb)
 
+    @property
+    def ai(self):
+        return bool(self.svc.roles)
+
     # ---------- state helpers ----------
     def _set(self, tg_id, link, **changes):
         state = dict(link["state"])
@@ -99,7 +103,7 @@ class Bot:
         ids = {p["id"] for p in projects}
         vids = {l["video_id"] for l in self.svc.db.select("project_videos", in_=("project_id", list(ids)))}
         reports = len(self.svc.db.select("analysis_results", {"user_id": user}))
-        stats = {"projects": len(ids), "videos": len(vids), "reports": reports}
+        stats = {"projects": len(ids), "videos": len(vids), "reports": reports, "selected": self.svc.clip_counts(user)[1]}
         return ui.home(stats, self._active(user, link), self.web_url)
 
     # ---------- messages ----------
@@ -126,10 +130,10 @@ class Bot:
         if cmd == "link":
             return self._link(chat_id, tg_id, arg, m)
         if cmd == "help":
-            return self.tg.send(chat_id, *ui.help_screen())
+            return self.tg.send(chat_id, *ui.help_screen(self.ai))
         link = self.svc.get_link(tg_id)
         if not link:
-            return self.tg.send(chat_id, *ui.welcome())
+            return self.tg.send(chat_id, *ui.welcome(self.ai))
         user = link["user_id"]
 
         if cmd == "start" or cmd == "cancel":
@@ -175,11 +179,15 @@ class Bot:
             return self.tg.send(chat_id, *ui.add_videos_prompt(p))
         if cmd == "analyze" or cmd == "analyse":
             p, _ = self._active_or_default(user, tg_id, link)
-            return self.tg.send(chat_id, *ui.analyse_menu(p, self.svc.list_project_videos(user, p["id"])))
+            return self.tg.send(chat_id, *ui.analyse_menu(p, self.svc.list_project_videos(user, p["id"]), self.ai))
+        if cmd == "aicheck":
+            return self.tg.send(chat_id, *self._aicheck(tg_id))
+        if cmd in ("clips", "library"):
+            return self.tg.send(chat_id, *ui.library(self.svc.library(user), 0))
         if cmd == "history":
             return self.tg.send(chat_id, *ui.history(self.svc.list_jobs(user), 0))
         if cmd == "settings":
-            return self.tg.send(chat_id, *ui.settings(link["prefs"]))
+            return self.tg.send(chat_id, *ui.settings(link["prefs"], self.ai))
         self.tg.send(chat_id, *self._home(user, link))
 
     def _add(self, chat_id, user, tg_id, link, project, raw):
@@ -188,7 +196,8 @@ class Bot:
         self.tg.typing(chat_id)
         results = self.svc.add_videos(user, project["id"], raw)
         self._set(tg_id, link, project=project["id"], **{"await": None})
-        self._show(chat_id, (sent or {}).get("message_id"), ui.add_report(project, results))
+        started = len(self.svc.auto_start(user, results)) if (self.ai and link["prefs"].get("auto", True)) else 0
+        self._show(chat_id, (sent or {}).get("message_id"), ui.add_report(project, results, started, self.ai))
 
     # ---------- transcripts ----------
     def _document(self, doc, chat_id, user, tg_id, link):
@@ -256,12 +265,12 @@ class Bot:
         if data == "noop":
             return
         if data == "hp":
-            return self._show(chat_id, mid, ui.help_screen())
+            return self._show(chat_id, mid, ui.help_screen(self.ai))
         if not self.limiter.allow(f"cb:{tg_id}", 60, 60):
             return
         link = self.svc.get_link(tg_id)
         if not link:
-            return self._show(chat_id, mid, ui.welcome())
+            return self._show(chat_id, mid, ui.welcome(self.ai))
         user, show = link["user_id"], (lambda screen: self._show(chat_id, mid, screen))
         cmd, _, rest = data.partition(":")
 
@@ -287,7 +296,7 @@ class Bot:
             return show(ui.add_videos_prompt(p))
         if cmd == "am":
             p = self.svc.get_project(user, rest)
-            return show(ui.analyse_menu(p, self.svc.list_project_videos(user, rest)))
+            return show(ui.analyse_menu(p, self.svc.list_project_videos(user, rest), self.ai))
         if cmd == "v":
             v = self.svc.video_summary(user, rest)
             v["_pid"] = (v.get("latest_job") or {}).get("project_id") or link["state"].get("project")
@@ -303,37 +312,89 @@ class Bot:
             return self._save_file(chat_id, user, tg_id, link, rest, pf["file_id"], pf.get("name"))
         if cmd == "an":
             job, _ = self.svc.request_analysis(user, rest)
-            return show(ui.job_card(job, self.svc.get_video(user, rest)))
+            return show(self._job_screen(user, job))
         if cmd == "aa":
             p = self.svc.get_project(user, rest)
             return show(ui.queued_batch(p, len(self.svc.analyse_project(user, rest))))
         if cmd == "j":
-            job = self.svc.get_job(user, rest)
-            return show(ui.job_card(job, self.svc.get_video(user, job["video_id"])))
+            return show(self._job_screen(user, self.svc.get_job(user, rest)))
         if cmd == "jr":
             job = self.svc.get_job(user, rest)
             result = self.svc.get_result(user, rest)
             if not result:
-                return show(ui.job_card(job, self.svc.get_video(user, job["video_id"])))
-            return show(ui.report(job, self.svc.get_video(user, job["video_id"]), result))
+                return show(self._job_screen(user, job))
+            return show(ui.report(job, self.svc.get_video(user, job["video_id"]), result, self.svc.list_clips(user, job["video_id"])))
+        if cmd == "cl":
+            vid, _, page = rest.partition(":")
+            return show(ui.clips_list(self.svc.get_video(user, vid), self.svc.list_clips(user, vid), self._int(page)))
+        if cmd == "c":
+            return show(self._clip_screen(user, rest))
+        if cmd in ("cs", "cx"):
+            want = "selected" if cmd == "cs" else "rejected"
+            cur = self.svc.get_clip(user, rest)["decision"]
+            self.svc.decide(user, rest, "none" if cur == want else want)  # tapping again undoes it
+            return show(self._clip_screen(user, rest))
+        if cmd == "ct":
+            c = self.svc.get_clip(user, rest)
+            return self.tg.send(chat_id, *ui.timestamps_message(c, self.svc.get_video(user, c["video_id"])))
+        if cmd == "lib":
+            return show(ui.library(self.svc.library(user), self._int(rest)))
+        if cmd == "au":
+            prefs = {**link["prefs"], "auto": not link["prefs"].get("auto", True)}
+            self.svc.set_prefs(tg_id, prefs)
+            return show(ui.settings(prefs, self.ai))
         if cmd == "h":
             return show(ui.history(self.svc.list_jobs(user), self._int(rest)))
         if cmd == "st":
-            return show(ui.settings(link["prefs"]))
+            return show(ui.settings(link["prefs"], self.ai))
         if cmd == "sn":
             prefs = {**link["prefs"], "notify": not link["prefs"]["notify"]}
             self.svc.set_prefs(tg_id, prefs)
-            return show(ui.settings(prefs))
+            return show(ui.settings(prefs, self.ai))
         if cmd == "sl" and rest in ui.LENGTHS:
             prefs = {**link["prefs"], "clip_length": rest}
             self.svc.set_prefs(tg_id, prefs)
-            return show(ui.settings(prefs))
+            return show(ui.settings(prefs, self.ai))
         if cmd == "us":
             return show(ui.confirm_unlink())
         if cmd == "uc":
             self.svc.unlink(tg_id)
             return show(ui.unlinked_done())
         show(self._home(user, link))
+
+    def _aicheck(self, tg_id):
+        """Tiny real call per AI model, so you can test your key from your phone (hidden command, rate-limited)."""
+        from llm import LLMError
+        from selfcheck import redact
+        if not self.limiter.allow(f"aic:{tg_id}", 3, 600):
+            return ui.error("Wait a few minutes before checking the AI again.")
+        if not self.svc.roles:
+            return ui.error("AI isn’t set up: GEMINI_API_KEY is empty on the server.")
+        seen, lines = {}, []
+        for role, llm in self.svc.roles.items():
+            key = (llm.provider, llm.model)
+            if key not in seen:
+                try:
+                    r = llm.generate("Reply with exactly one word.", "Say OK.", json_mode=False, max_tokens=20)
+                    seen[key] = f"works ({r.tokens_in}+{r.tokens_out} tokens)"
+                except LLMError as exc:
+                    seen[key] = f"FAILED [{exc.kind}] {redact(str(exc))}"
+                except Exception as exc:  # a diagnostic must report anything, never crash
+                    seen[key] = f"FAILED [{type(exc).__name__}] {redact(str(exc))}"
+            lines.append((role, llm.label(), seen[key]))
+        return ui.ai_check(lines)
+
+    def _job_screen(self, user, job):
+        video = self.svc.get_video(user, job["video_id"])
+        n = len(self.svc.list_clips(user, job["video_id"])) if job["status"] == "completed" else None
+        return ui.job_card(job, video, n)
+
+    def _clip_screen(self, user, clip_id):
+        c = self.svc.get_clip(user, clip_id)
+        clips = self.svc.list_clips(user, c["video_id"])
+        i = next((k for k, x in enumerate(clips) if x["id"] == c["id"]), 0)
+        return ui.clip_screen(c, self.svc.get_video(user, c["video_id"]), i + 1, len(clips),
+                              clips[i - 1]["id"] if i > 0 else None, clips[i + 1]["id"] if i + 1 < len(clips) else None)
 
     # ---------- notifications ----------
     def notify_job(self, job_id):
@@ -342,10 +403,11 @@ class Bot:
             return
         job = rows[0]
         video = self.svc.db.select("videos", {"id": job["video_id"]})[0]
+        n = len(self.svc.list_clips(job["user_id"], job["video_id"])) if job["status"] == "completed" else None
         for link in self.svc.links_for_user(job["user_id"]):
             if link["prefs"]["notify"]:
                 try:
-                    self.tg.send(link["chat_id"], *ui.job_card(job, video))
+                    self.tg.send(link["chat_id"], *ui.job_card(job, video, n))
                 except Exception:
                     log.exception("notification failed")
 

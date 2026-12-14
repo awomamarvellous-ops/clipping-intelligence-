@@ -433,7 +433,7 @@ class JobsAndNotifications(unittest.TestCase):
         self.run.drain()
         self.bot.handle_update(cb(1, f"jr:{job['id']}"))
         self.assertIn("DAILIES REPORT", self.tg.last)
-        self.assertIn("not in this version", self.tg.last)  # honest: no fake clips
+        self.assertIn("I won’t fake them", self.tg.last)  # honest: no AI configured, no fake clips
         self.assertEqual(self.svc.db.select("analysis_results")[0]["payload"]["clips"], [])
 
     def test_notifications_can_be_switched_off(self):
@@ -619,10 +619,11 @@ class Cinematic(unittest.TestCase):
             self.assertLessEqual(len(c[2]), 4096)
         self.assertIn("C L I P", self.tg.texts())
 
-    def test_all_seven_statuses_have_distinct_cinematic_labels(self):
-        want = ["Received", "Validating", "Waiting for transcript", "Queued", "Analysing", "Completed", "Failed"]
+    def test_all_statuses_have_distinct_cinematic_labels(self):
+        # the 7 required statuses plus "Transcribing" (added in v0.4 for automatic transcription)
+        want = ["Received", "Validating", "Waiting for transcript", "Queued", "Transcribing", "Analysing", "Completed", "Failed"]
         self.assertEqual([ui.STATUS[k][1] for k in ui.STATUS], want)
-        self.assertEqual(len({ui.status_line(k) for k in ui.STATUS}), 7)
+        self.assertEqual(len({ui.status_line(k) for k in ui.STATUS}), 8)
         self.assertEqual(ui.strip("completed"), "▰▰▰▰▰▰")
 
     def test_timecode_format(self):

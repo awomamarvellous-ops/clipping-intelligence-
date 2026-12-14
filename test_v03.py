@@ -148,7 +148,7 @@ class Config(unittest.TestCase):
 
     def test_telegram_warnings_and_webhook_rules(self):
         _, w = check_env({**self.good, "TELEGRAM_BOT_TOKEN": "t", "PUBLIC_URL": "http://x"})
-        self.assertEqual(len(w), 2)
+        self.assertEqual(len(w), 3)  # username, https, and "no GEMINI_API_KEY"
         p, _ = check_env({**self.good, "TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_MODE": "webhook"})
         self.assertTrue(any("webhook" in x for x in p))
         self.assertEqual(check_env({**self.good})[0], [])  # youtube key never required
@@ -253,7 +253,7 @@ class HonestLabels(unittest.TestCase):
         js, html = read("app.js"), read("index.html")
         for stale in ["Arrives in", "v0.2", "v0.4", "v0.6"]:
             self.assertNotIn(stale, js + html)
-        self.assertEqual(html.count('class="soon"'), 5)  # five unbuilt sections are marked
+        self.assertEqual(html.count('class="soon"'), 4)  # four unbuilt sections are marked
         self.assertIn("analysisPage", js)
 
     @unittest.skipUnless(shutil.which("node"), "node not installed")
@@ -261,7 +261,7 @@ class HonestLabels(unittest.TestCase):
         self.assertEqual(subprocess.run(["node", "--check", "app.js"], capture_output=True).returncode, 0)
 
     def test_settings_do_not_pretend_clip_length_is_active(self):
-        self.assertIn("once moment detection ships", ui.settings({"notify": True, "clip_length": "m"})[0])
+        self.assertIn("when AI is set up", ui.settings({"notify": True, "clip_length": "m"})[0])
 
 
 # ---------- reliability ----------
@@ -345,7 +345,7 @@ class MigrationFiles(unittest.TestCase):
         for line in read(".env.example").splitlines():
             if "=" in line and not line.startswith("#"):
                 k, v = line.strip().split("=", 1)
-                self.assertTrue(v in ("", "polling"), line)
+                self.assertTrue(v in ("", "polling", "free", "0", "gemini-3.5-flash-lite"), line)  # safe defaults only
 
 
 if __name__ == "__main__":

@@ -12,9 +12,9 @@ from youtube import parse_video_id
 MAX_URLS = 20
 MAX_TRANSCRIPT_BYTES = 2_000_000
 ALLOWED_EXT = (".srt", ".vtt", ".txt")
-ACTIVE = ("received", "validating", "waiting_for_transcript", "queued", "analysing")
+ACTIVE = ("received", "validating", "waiting_for_transcript", "queued", "transcribing", "analysing")
 LINK_TTL_SECONDS = 600
-DEFAULT_PREFS = {"notify": True, "clip_length": "m"}
+DEFAULT_PREFS = {"notify": True, "clip_length": "m", "auto": True}
 
 
 class ServiceError(Exception):
@@ -36,6 +36,25 @@ class Service:
         self.db, self.resolve = db, resolver
         self.enqueue = enqueue or (lambda job_id: None)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.roles: dict = {}      # AI roles (see llm.build_roles); empty = AI not configured
+        self.budget_usd = 0.0      # monthly cap for PAID AI; $0 means paid AI can never run
+
+    # ---------- AI capability ----------
+    @property
+    def can_transcribe(self):
+        return "transcribe" in self.roles
+
+    @property
+    def can_find_clips(self):
+        return "scout" in self.roles and "judge" in self.roles
+
+    def make_brain(self, user, job_id):
+        from llm import Brain, Meter
+        return Brain(self.roles, Meter(self.db, user, job_id, self.budget_usd)) if self.roles else None
+
+    def user_prefs(self, user):
+        links = self.links_for_user(user)
+        return links[0]["prefs"] if links else dict(DEFAULT_PREFS)
 
     # ---------- projects ----------
     def create_project(self, user, name, topic=None):
@@ -162,9 +181,10 @@ class Service:
     def video_summary(self, user, video_id):
         v = self.get_video(user, video_id)
         tx = self.latest_transcript(user, video_id)
-        v["transcript"] = {"timing": tx["timing"], "segments": len(tx["segments"])} if tx else None
+        v["transcript"] = {"timing": tx["timing"], "segments": len(tx["segments"]), "source": tx.get("source")} if tx else None
         jobs = self.db.select("analysis_jobs", {"user_id": user, "video_id": video_id}, order="created_at", desc=True, limit=1)
         v["latest_job"] = jobs[0] if jobs else None
+        v["clip_count"] = len(self.db.select("clip_recommendations", {"user_id": user, "video_id": video_id}, cols="id"))
         return v
 
     # ---------- transcripts ----------
@@ -209,37 +229,135 @@ class Service:
 
     # ---------- analysis jobs ----------
     def request_analysis(self, user, video_id):
-        """Returns (job, created). One active job per video per user."""
+        """Returns (job, created). One active job per video per user. Without a transcript the worker
+        transcribes automatically if AI is configured; otherwise the job waits for an upload."""
         self.get_video(user, video_id)
+        tx = self.latest_transcript(user, video_id)
         for j in self.db.select("analysis_jobs", {"user_id": user, "video_id": video_id}):
             if j["status"] in ACTIVE:
+                if j["status"] == "waiting_for_transcript" and not tx and self.can_transcribe:  # retry the auto-transcript
+                    j = self.db.update("analysis_jobs", {"id": j["id"]}, {"status": "queued", "error": None})[0]
+                    self.enqueue(j["id"])
                 return j, False
         mine = {p["id"] for p in self.db.select("projects", {"owner_id": user})}
         pid = next(l["project_id"] for l in self.db.select("project_videos", {"video_id": video_id}) if l["project_id"] in mine)
         try:
             job = self.db.insert("analysis_jobs", {"user_id": user, "project_id": pid, "video_id": video_id,
-                                                   "kind": "transcript_audit", "status": "received", "error": None})
+                                                   "kind": "full_analysis", "status": "received", "error": None})
         except Exception:  # a parallel request won the race (unique index): hand back its job
             for j in self.db.select("analysis_jobs", {"user_id": user, "video_id": video_id}):
                 if j["status"] in ACTIVE:
                     return j, False
             raise
         self.db.update("analysis_jobs", {"id": job["id"]}, {"status": "validating"})
-        if self.latest_transcript(user, video_id):
+        if tx is not None or self.can_transcribe:  # something can run: existing transcript, or AI will make one
             job = self.db.update("analysis_jobs", {"id": job["id"]}, {"status": "queued"})[0]
             self.enqueue(job["id"])
         else:
             job = self.db.update("analysis_jobs", {"id": job["id"]}, {"status": "waiting_for_transcript"})[0]
         return job, True
 
+    def auto_start(self, user, results):
+        """After links are added: start a job for each NEW video (never repeat work already done)."""
+        jobs = []
+        for r in results:
+            v = r.get("video")
+            if not r.get("ok") or not v or r.get("duplicate"):
+                continue
+            if self.db.select("analysis_jobs", {"user_id": user, "video_id": v["id"]}, limit=1):
+                continue  # already analysed, running or waiting: reuse, don't redo
+            if not (self.can_transcribe or self.latest_transcript(user, v["id"])):
+                continue  # nothing can run yet; the user will add a transcript
+            job, created = self.request_analysis(user, v["id"])
+            if created:
+                r["job"] = job["status"]
+                jobs.append(job)
+        return jobs
+
+    def save_auto_transcript(self, user, video_id, res, provider, model):
+        return self.db.insert("transcripts", {
+            "video_id": video_id, "user_id": user, "source": "auto_llm", "timing": "segment", "segments": res["segments"],
+            "provenance": {"auto": True, "approximate": True, "provider": provider, "model": model, "chunks": res["chunks"],
+                           "complete": res["complete"], "timestamp_bases": res["bases"], "warnings": res["notes"]}})
+
+    # ---------- clips & editorial decisions ----------
+    def store_clips(self, user, video_id, result_id, clips):
+        rows = []
+        for c in clips:
+            rows.append(self.db.insert("clip_recommendations", {
+                "result_id": result_id, "user_id": user, "video_id": video_id, "start_seconds": c["start"], "end_seconds": c["end"],
+                "title": c["title"], "hook": c["hook"], "rationale": c["rationale"],
+                "scores": {"dimensions": c["scores"], "total": c["total"]},
+                "timestamp_confidence": c["confidence"], "timestamp_verified": False,
+                "details": {"weaknesses": c["weaknesses"], "standalone": c["standalone"], "first_words": c["first_words"],
+                            "last_words": c["last_words"], "text": c["text"], "topic": c["topic"], "why": c["why"],
+                            "confidence_note": c["confidence_note"], "duration": c["duration"]}}))
+        return rows
+
+    def _clip_view(self, row, decision=None):
+        d, sc = row.get("details") or {}, row.get("scores") or {}
+        return {"id": row["id"], "video_id": row["video_id"], "start": float(row["start_seconds"]), "end": float(row["end_seconds"]),
+                "duration": d.get("duration") or round(float(row["end_seconds"]) - float(row["start_seconds"]), 3),
+                "title": row.get("title") or "Untitled clip", "hook": row.get("hook") or "", "rationale": row.get("rationale") or "",
+                "total": sc.get("total", 0), "dimensions": sc.get("dimensions", {}), "weaknesses": d.get("weaknesses", []),
+                "standalone": d.get("standalone", True), "first_words": d.get("first_words", ""), "last_words": d.get("last_words", ""),
+                "text": d.get("text", ""), "confidence": row.get("timestamp_confidence") or "low",
+                "confidence_note": d.get("confidence_note", ""), "verified": bool(row.get("timestamp_verified")),
+                "decision": decision}
+
+    def _decisions(self, user, clip_ids):
+        latest = {}
+        for d in self.db.select("editorial_decisions", {"user_id": user}, in_=("clip_id", clip_ids), order="created_at", desc=True):
+            latest.setdefault(d["clip_id"], d["decision"])
+        return latest
+
+    def list_clips(self, user, video_id):
+        self.get_video(user, video_id)
+        rows = self.db.select("clip_recommendations", {"user_id": user, "video_id": video_id})
+        dec = self._decisions(user, [r["id"] for r in rows])
+        views = [self._clip_view(r, dec.get(r["id"])) for r in rows]
+        return sorted(views, key=lambda c: -c["total"])
+
+    def get_clip(self, user, clip_id):
+        rows = self.db.select("clip_recommendations", {"id": clip_id, "user_id": user}) if _is_uuid(clip_id) else []
+        if not rows:
+            raise ServiceError("Clip not found.", 404)
+        return self._clip_view(rows[0], self._decisions(user, [clip_id]).get(clip_id))
+
+    def decide(self, user, clip_id, decision):
+        if decision not in ("selected", "rejected", "maybe", "none"):
+            raise ServiceError("Unknown decision.", 422)
+        self.get_clip(user, clip_id)
+        self.db.insert("editorial_decisions", {"user_id": user, "clip_id": clip_id, "decision": "maybe" if decision == "none" else decision})
+        return self.get_clip(user, clip_id)
+
+    def library(self, user, decision="selected"):
+        rows = self.db.select("clip_recommendations", {"user_id": user})
+        dec = self._decisions(user, [r["id"] for r in rows])
+        vids = {v["id"]: v for v in self.db.select("videos", in_=("id", list({r["video_id"] for r in rows})))}
+        out = []
+        for r in rows:
+            if dec.get(r["id"]) == decision:
+                v = self._clip_view(r, decision)
+                v["video"] = {k: vids.get(r["video_id"], {}).get(k) for k in ("id", "title", "url", "youtube_id")}
+                out.append(v)
+        return sorted(out, key=lambda c: -c["total"])
+
+    def clip_counts(self, user):
+        rows = self.db.select("clip_recommendations", {"user_id": user}, cols="id")
+        return len(rows), len(self.library(user))
+
     def analyse_project(self, user, project_id):
-        """Queue every video in the project that already has a transcript."""
+        """Queue every video that can run now and hasn't been analysed yet (finished work is reused)."""
         jobs = []
         for v in self.list_project_videos(user, project_id):
-            if v["status"] == "transcript_ready":
-                job, created = self.request_analysis(user, v["id"])
-                if created:
-                    jobs.append(job)
+            if not (v["status"] == "transcript_ready" or self.can_transcribe):
+                continue
+            if (v.get("latest_job") or {}).get("status") == "completed":
+                continue
+            job, created = self.request_analysis(user, v["id"])
+            if created:
+                jobs.append(job)
         return jobs
 
     def get_job(self, user, job_id):
