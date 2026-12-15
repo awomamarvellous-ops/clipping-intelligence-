@@ -386,8 +386,12 @@ class Bot:
 
     def _job_screen(self, user, job):
         video = self.svc.get_video(user, job["video_id"])
-        n = len(self.svc.list_clips(user, job["video_id"])) if job["status"] == "completed" else None
-        return ui.job_card(job, video, n)
+        n = engine = None
+        if job["status"] == "completed":
+            n = len(self.svc.list_clips(user, job["video_id"]))
+            res = self.svc.get_result(user, job["id"])
+            engine = (res or {}).get("payload", {}).get("clip_engine")
+        return ui.job_card(job, video, n, engine)
 
     def _clip_screen(self, user, clip_id):
         c = self.svc.get_clip(user, clip_id)
@@ -403,11 +407,15 @@ class Bot:
             return
         job = rows[0]
         video = self.svc.db.select("videos", {"id": job["video_id"]})[0]
-        n = len(self.svc.list_clips(job["user_id"], job["video_id"])) if job["status"] == "completed" else None
+        n = engine = None
+        if job["status"] == "completed":
+            n = len(self.svc.list_clips(job["user_id"], job["video_id"]))
+            res = self.svc.db.select("analysis_results", {"job_id": job_id})
+            engine = res[0]["payload"].get("clip_engine") if res else None
         for link in self.svc.links_for_user(job["user_id"]):
             if link["prefs"]["notify"]:
                 try:
-                    self.tg.send(link["chat_id"], *ui.job_card(job, video, n))
+                    self.tg.send(link["chat_id"], *ui.job_card(job, video, n, engine))
                 except Exception:
                     log.exception("notification failed")
 

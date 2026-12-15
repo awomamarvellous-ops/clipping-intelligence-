@@ -4,6 +4,7 @@ v0.2 implements a real, honest first stage: a TRANSCRIPT AUDIT (timing integrity
 issues). It does NOT detect moments or recommend clips; that engine is not implemented yet.
 Clip bounds validation and segment snapping are implemented so v0.3 has a verified base."""
 from db import now_iso
+from transcript import sanitize_segments
 
 ENGINE, VERSION = "transcript_audit", "0.4"
 LARGE_GAP, OVERLAP_TOL, DURATION_TOL = 60.0, 0.25, 2.0
@@ -129,11 +130,17 @@ def run_job(svc, job_id: str):
         if tx is None:
             return _set(db, job_id, status="waiting_for_transcript", error=None)
 
-        # 2. audit what we have
+        # 2. audit what we have (impossible segments are removed first, so a few bad lines can't block everything)
+        if tx["timing"] == "segment":
+            clean, removed = sanitize_segments(tx["segments"])
+            if removed:
+                notes.append(f"{removed} segment(s) with impossible timing were ignored.")
+            tx = {**tx, "segments": clean}
         payload = audit_transcript(tx, video.get("duration_seconds"))
         prov = tx.get("provenance") or {}
         payload["transcript"] = {"source": tx.get("source"), "approximate": bool(prov.get("approximate")),
-                                 "complete": prov.get("complete"), "notes": notes + list(prov.get("warnings") or [])}
+                                 "complete": prov.get("complete"),
+                                 "notes": list(dict.fromkeys(notes + list(prov.get("warnings") or [])))}
         clips, clip_engine = [], "not_configured"
 
         # 3. find clips (only on a trustworthy timed transcript)
@@ -154,6 +161,7 @@ def run_job(svc, job_id: str):
                 clips, clip_engine = out["clips"], "ok"
                 payload["agent_stats"], payload["transcript"]["notes"] = out["stats"], payload["transcript"]["notes"] + out["notes"]
         payload["clip_engine"], payload["clip_count"] = clip_engine, len(clips)
+        payload["near_miss"] = bool(clips and clips[0].get("near_miss"))
         if brain:
             payload["llm"] = brain.meter.summary()
         result = db.insert("analysis_results", {"job_id": job_id, "user_id": user, "video_id": vid, "engine": "full_analysis",

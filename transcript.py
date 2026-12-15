@@ -61,3 +61,21 @@ def parse_transcript(text: str) -> dict:
         "segments": [{"start": None, "end": None, "text": p} for p in paragraphs],
         "warnings": [],
     }
+
+
+def sanitize_segments(segs, trim_overlaps=False):
+    """Make a timed transcript safe to analyse: sort by time and drop impossible ranges. Optionally trim overlaps
+    (used for AI transcripts only: a human's .srt keeps its exact times). Returns (clean_segments, removed_count)."""
+    ordered = sorted((x for x in segs if x.get("start") is not None and x.get("end") is not None),
+                     key=lambda x: (x["start"], x["end"]))
+    clean, removed, prev_end = [], len(segs) - len(ordered), None
+    for x in ordered:
+        a, b = x["start"], x["end"]
+        if trim_overlaps and prev_end is not None and a < prev_end:
+            a = prev_end
+        if b <= a:
+            removed += 1
+            continue
+        clean.append({**x, "start": round(a, 3), "end": round(b, 3)})
+        prev_end = max(prev_end or 0, b)
+    return clean, removed

@@ -317,7 +317,12 @@ def file_picker(videos):
 
 
 # ---------- jobs ----------
-def job_card(job, video, clip_count=None):
+NO_CLIPS = {"ok": "No clip met the quality bar.", "timestamps_unusable": "No clips: the timestamps failed the checks. See the report.",
+            "needs_timed_transcript": "No clips: this transcript has no timestamps.",
+            "not_configured": "No clips: AI isn’t set up on this server."}
+
+
+def job_card(job, video, clip_count=None, engine=None):
     st = job["status"]
     t = head(f"🎬 <b>{e(short(title_of(video), 50))}</b>\n\n{status_line(st)}\n<code>{strip(st)}</code>")
     if st == "waiting_for_transcript":
@@ -327,7 +332,7 @@ def job_card(job, video, clip_count=None):
         t += "\n\n<i>Running in the background. I’ll message you when it wraps.</i>"
     if st == "completed":
         t += (f"\n\n✂️ <b>{clip_count}</b> cut{'s' if clip_count != 1 else ''} found" if clip_count
-              else "\n\n<i>No strong clips found, or clip search wasn’t available. See the report.</i>")
+              else f"\n\n<i>{NO_CLIPS.get(engine, 'No clips were produced. See the report.')}</i>")
     if st == "failed":
         t += f"\n\n<i>{e(short(job.get('error') or 'Unknown error', 200))}</i>"
     rows = []
@@ -374,15 +379,23 @@ def report(job, video, result, clips=None):
     t += f"\n\n{'✅ <b>Timestamps look consistent</b>' if ok else '⚠️ <b>Timestamps not usable yet</b>'}"
     for i in [x for x in p["issues"] if x["level"] in ("error", "warning", "info")][:4]:
         t += f"\n  {'✖' if i['level'] == 'error' else '▫️'} {e(short(i['message'], 120))}"
-    for n in (tr.get("notes") or [])[:3]:
-        t += f"\n  ▫️ {e(short(n, 120))}"
+    for n in (tr.get("notes") or [])[:6]:
+        t += f"\n  ▫️ {e(short(n, 150))}"
     engine = p.get("clip_engine", "not_configured")
-    if clips:
+    st = p.get("agent_stats") or {}
+    if clips and p.get("near_miss"):
+        t += (f"\n\n⚠️ <b>Nothing cleared the quality bar ({st.get('min_total', 60):.0f}).</b> "
+              f"Closest {len(clips)} shown, marked ⚠️ (best score {st.get('best_total', 0):.0f}).")
+    elif clips:
         t += f"\n\n✂️ <b>{len(clips)} cut{'s' if len(clips) != 1 else ''}</b> (best first)"
         for n, c in enumerate(clips[:3], 1):
             t += f"\n  {n}. <b>{c['total']:.0f}</b> · <code>{tc(c['start'])[:8]}–{tc(c['end'])[:8]}</code> · {e(short(c['title'], 36))}"
     elif engine == "ok":
-        t += "\n\n✂️ <b>No clip met the quality bar.</b> I’d rather show none than mediocre ones."
+        best = st.get("best_total")
+        t += "\n\n✂️ <b>No clip scored high enough to show.</b>" + (f" Best candidate: {best:.0f} (shown from 45 up)." if best is not None else "")
+    if st and engine == "ok":
+        t += (f"\n<code>proposed {st.get('proposed', 0)} → valid {st.get('valid', 0)} → scored "
+              f"{st.get('judged', 0) - st.get('unscored', 0)} → shown {st.get('kept', 0)}</code>")
     elif engine == "needs_timed_transcript":
         t += "\n\n✂️ No clips: this transcript has no timestamps."
     elif engine == "timestamps_unusable":
@@ -464,7 +477,7 @@ def clips_list(video, clips, page):
     chosen, page = chunk(clips, page)
     t = head(f"✂️ <b>CUTS</b> · {e(short(title_of(video), 44))}") + \
         ("\nBest first. Tap one to open it." if clips else "\n<i>No cuts for this reel.</i>")
-    rows = [[B(f"{DECISION_ICON.get(c['decision'], '✂️')} {c['total']:.0f} · {tc(c['start'])[:8]} · {short(c['title'], 26)}", f"c:{c['id']}")]
+    rows = [[B(f"{DECISION_ICON.get(c['decision'], '⚠️' if c.get('near_miss') else '✂️')} {c['total']:.0f} · {tc(c['start'])[:8]} · {short(c['title'], 26)}", f"c:{c['id']}")]
             for c in chosen]
     rows += pager(page, len(clips), f"cl:{video['id']}")
     rows.append([B("🎥 Reel", f"v:{video['id']}"), B("🏠 Home", "m")])
@@ -475,9 +488,10 @@ def clip_screen(c, video, n, total, prev_id=None, next_id=None):
     dims = " · ".join(f"{k} {c['dimensions'].get(k, 0):.0f}" for k in
                       ("opening", "engagement", "clarity", "impact", "completeness", "originality", "payoff"))
     state = {"selected": "  ✅ <b>SELECTED</b>", "rejected": "  ✖ <i>rejected</i>"}.get(c["decision"], "")
+    near = "\n⚠️ <i>Below the quality bar: shown only because nothing scored higher.</i>" if c.get("near_miss") else ""
     t = head(f"✂️ <b>CUT {n:02d} / {total:02d}</b>{state}\n<b>{e(c['title'])}</b>") + \
         f"\n<code>{tc(c['start'])} → {tc(c['end'])}</code> · {c['duration']:.1f}s\n" \
-        f"🎯 Score <b>{c['total']:.0f}</b>/100 · timestamps: <b>{e(c['confidence'])}</b> ({e(c['confidence_note'])})\n"
+        f"🎯 Score <b>{c['total']:.0f}</b>/100 · timestamps: <b>{e(c['confidence'])}</b> ({e(c['confidence_note'])}){near}\n"
     if c["hook"]:
         t += f"🪝 <i>{e(c['hook'])}</i> <i>(optional suggestion)</i>\n"
     t += f"\n▸ Opens: “{e(c['first_words'])}…”\n▸ Ends: “…{e(c['last_words'])}”\n"

@@ -1,8 +1,20 @@
-# Clip Intelligence v0.4.1: send a link, get clips
+# Clip Intelligence v0.4.2: send a link, get clips
 
 Paste a public YouTube link (Telegram or website). The server transcribes it with Gemini, finds clip candidates
 with a small team of AI agents, checks every timestamp and score in code, and messages you when it's done.
 No transcript upload needed (upload is still the fallback). Built on v0.3.1; nothing removed.
+
+## v0.4.2 fix (from your first real report)
+Transcription worked, but the report said "timestamps not usable" and no clips. Causes found in the numbers you sent:
+the AI answered some slices in mixed time styles and I guessed the style from the first segment, so 195 of 405
+segments were silently thrown away (leaving a 395s hole); a clamping bug also created a zero-length segment, and the
+safety check let ONE bad segment block ALL clip finding.
+Fixed: each slice is now read both ways and the better fit wins; a slice that is mostly unusable is retried once with a
+stricter time instruction; impossible segments are removed instead of blocking everything; AI transcripts are
+sorted and de-overlapped; the report says exactly what each slice did.
+Also: "no clips" now always says why (a funnel line: proposed, valid, scored, shown, plus the best score), and when
+nothing clears the quality bar of 60 the closest few (45 or more) are shown, clearly marked "below the quality bar".
+No database change needed.
 
 ## v0.4.1 hotfix (from your first real run)
 `/aicheck` passed but a real link failed with "The AI's transcript had an unexpected format". The reply had a shape my
@@ -63,10 +75,10 @@ main.py service.py bot.py ui.py tg.py pipeline.py jobs.py selfcheck.py db.py you
 **llm.py** (providers, cost guard) **transcribe.py** (auto transcripts) **agents.py** (Scout/Judge/Hook)
 index.html app.js style.css manifest.json icon.svg
 schema.sql migration_v02.sql migration_v03.sql **migration_v04.sql** fix_permissions.sql
-test_v02.py test_v03.py test_v031.py **test_v04.py** test_v041.py AUDIT_v0.2.md
+test_v02.py test_v03.py test_v031.py **test_v04.py** test_v041.py test_v042.py AUDIT_v0.2.md
 
 ## Verified vs NOT verified
-Verified by 188 automated tests (187 passed, 1 skipped: it needs FastAPI): request shapes for Gemini/Anthropic,
+Verified by 209 automated tests (208 passed, 1 skipped: it needs FastAPI): request shapes for Gemini/Anthropic,
 error classification and retries, transcription slicing and timestamp normalisation, agent validation and scoring,
 the full link-to-clips flow, fallbacks, budget guard, decisions/library, authorization and isolation, Telegram
 screens (button limits, escaping), config checks.

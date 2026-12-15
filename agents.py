@@ -14,6 +14,7 @@ WEAKNESSES = {"weak_opening": "Weak opening", "needs_context": "Needs too much c
               "incomplete": "Incomplete thought", "poor_audio": "Poor audio", "unclear_reference": "Unclear reference",
               "misleading": "Potentially misleading when isolated"}
 LENGTHS = {"s": (15, 30, 10, 45), "m": (30, 60, 20, 90), "l": (60, 90, 40, 150)}  # target lo, hi, hard min, hard max
+NEAR_MISS_MIN, NEAR_MISS_N = 45.0, 3
 MIN_TOTAL, TOP_N, MAX_JUDGED, WINDOW, OVERLAP, PER_WINDOW = 60.0, 5, 12, 720, 60, 4
 
 
@@ -197,6 +198,10 @@ def find_clips(brain, tx, duration, length="m", top_n=TOP_N, min_total=MIN_TOTAL
     cands, s_stats = scout(brain, tx, duration, length)
     judged, j_stats = judge(brain, tx, cands, length) if cands else ([], {"judged": 0, "unscored": 0})
     kept = sorted([c for c in judged if c["total"] >= min_total], key=lambda c: -c["total"])[:top_n]
+    near = False
+    if not kept and judged:  # nothing cleared the bar: show the closest, clearly labelled, rather than silence
+        kept = sorted([c for c in judged if c["total"] >= NEAR_MISS_MIN], key=lambda c: -c["total"])[:NEAR_MISS_N]
+        near = bool(kept)
     h = {}
     if kept and brain.has("hook"):
         try:
@@ -210,6 +215,7 @@ def find_clips(brain, tx, duration, length="m", top_n=TOP_N, min_total=MIN_TOTAL
         fw, lw = first_last(text)
         hk = h.get(i, {})
         final.append({**c, "duration": round(c["end"] - c["start"], 3), "text": text[:1500], "first_words": fw,
-                      "last_words": lw, "hook": hk.get("hook") or "", "title": hk.get("title") or c["topic"] or "Untitled clip",
+                      "last_words": lw, "near_miss": near, "hook": hk.get("hook") or "", "title": hk.get("title") or c["topic"] or "Untitled clip",
                       "confidence": conf, "confidence_note": conf_note})
-    return {"clips": final, "notes": notes, "stats": {**s_stats, **j_stats, "kept": len(final), "min_total": min_total}}
+    return {"clips": final, "notes": notes, "stats": {**s_stats, **j_stats, "kept": len(final), "min_total": min_total, "near_miss": near,
+                      "best_total": max((c["total"] for c in judged), default=None)}}

@@ -48,6 +48,7 @@ function clipCard(c, video) {
   const copy = `${c.title}\nStart ${tc(c.start)}\nEnd   ${tc(c.end)}\nLength ${c.duration.toFixed(1)}s\n${ytAt(video, c.start)}`;
   return `<div class="item ${c.decision === "selected" ? "ready" : ""}" data-clip="${esc(c.id)}" data-dec="${esc(c.decision || "")}">
     <strong>${esc(c.title)}</strong>
+    ${c.near_miss ? `<span class="badge missing">Below the quality bar: shown only because nothing scored higher</span>` : ""}
     <span><code>${tc(c.start)} → ${tc(c.end)}</code> · ${c.duration.toFixed(1)}s · score <b>${Math.round(c.total)}</b>/100</span>
     ${c.hook ? `<span class="muted">Hook (optional suggestion): ${esc(c.hook)}</span>` : ""}
     <span class="muted">Opens: “${esc(c.first_words)}…” · Ends: “…${esc(c.last_words)}”</span>
@@ -312,9 +313,11 @@ async function jobPage(id) {
         ${p.issues.length ? `<h2>Findings</h2>` + p.issues.map(i => `<p>${i.level === "error" ? "✖" : "▫️"} ${esc(i.message)}</p>`).join("") : ""}
         ${p.transcript && p.transcript.approximate ? `<p class="badge missing">Transcript made by AI: wording and timestamps are approximate.</p>` : ""}
         ${((p.transcript && p.transcript.notes) || []).map(n => `<p class="muted">▫️ ${esc(n)}</p>`).join("")}
+        ${p.agent_stats ? `<p class="muted">Funnel: proposed ${p.agent_stats.proposed} → valid ${p.agent_stats.valid} → scored ${p.agent_stats.judged - p.agent_stats.unscored} → shown ${p.agent_stats.kept}</p>` : ""}
+        ${p.near_miss ? `<p class="badge missing">Nothing cleared the quality bar. The closest candidates are shown, marked.</p>` : ""}
         <h2>Cuts (${clips.length})</h2>
         ${clips.length ? clips.map(c => clipCard(c, video)).join("")
-          : `<div class="stage">${{ ok: "No clip met the quality bar. Better none than mediocre ones.", needs_timed_transcript: "No clips: this transcript has no timestamps.",
+          : `<div class="stage">${{ ok: "No clip scored high enough to show." + (p.agent_stats && p.agent_stats.best_total != null ? ` Best candidate: ${Math.round(p.agent_stats.best_total)}.` : ""), needs_timed_transcript: "No clips: this transcript has no timestamps.",
               timestamps_unusable: "No clips: the timestamps failed the checks above." }[p.clip_engine] || "No clips were generated: AI isn’t set up on this server."}</div>`}
         <p class="muted">Timestamps are not frame-verified. Use the ▶ links to check each cut.</p>
         <p style="margin-top:1rem">${job.project_id ? `<a class="btn" href="#/project/${esc(job.project_id)}">Back to project</a>` : ""}</p>`;

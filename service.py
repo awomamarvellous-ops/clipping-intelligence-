@@ -278,7 +278,8 @@ class Service:
         return self.db.insert("transcripts", {
             "video_id": video_id, "user_id": user, "source": "auto_llm", "timing": "segment", "segments": res["segments"],
             "provenance": {"auto": True, "approximate": True, "provider": provider, "model": model, "chunks": res["chunks"],
-                           "complete": res["complete"], "timestamp_bases": res["bases"], "warnings": res["notes"]}})
+                           "complete": res["complete"], "timestamp_bases": res["bases"], "slices": res.get("slices", []),
+                           "warnings": res["notes"]}})
 
     # ---------- clips & editorial decisions ----------
     def store_clips(self, user, video_id, result_id, clips):
@@ -291,7 +292,7 @@ class Service:
                 "timestamp_confidence": c["confidence"], "timestamp_verified": False,
                 "details": {"weaknesses": c["weaknesses"], "standalone": c["standalone"], "first_words": c["first_words"],
                             "last_words": c["last_words"], "text": c["text"], "topic": c["topic"], "why": c["why"],
-                            "confidence_note": c["confidence_note"], "duration": c["duration"]}}))
+                            "confidence_note": c["confidence_note"], "duration": c["duration"], "near_miss": bool(c.get("near_miss"))}}))
         return rows
 
     def _clip_view(self, row, decision=None):
@@ -303,6 +304,7 @@ class Service:
                 "standalone": d.get("standalone", True), "first_words": d.get("first_words", ""), "last_words": d.get("last_words", ""),
                 "text": d.get("text", ""), "confidence": row.get("timestamp_confidence") or "low",
                 "confidence_note": d.get("confidence_note", ""), "verified": bool(row.get("timestamp_verified")),
+                "near_miss": bool(d.get("near_miss")),
                 "decision": decision}
 
     def _decisions(self, user, clip_ids):
