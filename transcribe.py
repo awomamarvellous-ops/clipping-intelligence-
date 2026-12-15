@@ -3,8 +3,19 @@ in 10-minute slices. We never download or store the video.
 
 HONEST LIMITS: the text is AI-generated (wording may differ slightly from what was said) and the timestamps are
 approximate. Nothing produced here is ever marked verified."""
+import json
+import logging
+
 from agents import fmt_ts, parse_time
 from llm import LLMError
+from selfcheck import redact
+
+log = logging.getLogger("transcribe")
+START_KEYS = ("start", "start_time", "startTime", "start_seconds", "begin", "from", "timestamp", "time")
+END_KEYS = ("end", "end_time", "endTime", "end_seconds", "to", "stop")
+TEXT_KEYS = ("text", "transcript", "content", "speech", "caption", "line", "sentence")
+RETRY_HINT = ('\n\nYour last answer had the wrong shape. Reply with EXACTLY this shape and nothing else: '
+              '{"segments":[{"start":0,"end":5,"text":"..."}]}')
 
 CHUNK_SECONDS = 600
 MAX_CHUNKS = 18  # 3 hours
@@ -20,19 +31,56 @@ def _prompt(clip_len):
             'If there is no speech, return {"segments":[]}.')
 
 
+def _pick(d, keys):
+    for k in keys:
+        if d.get(k) not in (None, ""):
+            return d[k]
+    return None
+
+
+def extract_segments(obj, depth=0):
+    """Find the list of segments in whatever shape the model returned (a bare list, a differently named key,
+    or nested one level). None means there really isn't one."""
+    if isinstance(obj, list):
+        return obj
+    if isinstance(obj, dict) and depth < 3:
+        for key in ("segments", "transcript", "transcription", "captions", "lines", "results", "items"):
+            if isinstance(obj.get(key), list):
+                return obj[key]
+        for v in obj.values():
+            if isinstance(v, list) and v and all(isinstance(x, dict) for x in v):
+                return v
+        for v in obj.values():
+            if isinstance(v, dict):
+                found = extract_segments(v, depth + 1)
+                if found is not None:
+                    return found
+    return None
+
+
+def describe(obj):
+    """Shape only, never content: safe to show the user."""
+    if isinstance(obj, dict):
+        return "an object with keys: " + (", ".join(str(k) for k in list(obj)[:6]) or "none")
+    return type(obj).__name__
+
+
 def normalise(raw, offset, clip_len):
     """Turn the model's segments into absolute video time. Detects whether the model used clip-relative time
     (asked for) or whole-video time (some models do), and drops anything outside the slice we asked for."""
-    rows, dropped = [], 0
-    for r in raw:
-        if not isinstance(r, dict):
-            dropped += 1
-            continue
-        a, b, t = parse_time(r.get("start")), parse_time(r.get("end")), str(r.get("text") or "").strip()
-        if a is None or b is None or not t or b <= a:
+    items = [r for r in raw if isinstance(r, dict)]
+    dropped = len(raw) - len(items)
+    parsed = [[parse_time(_pick(r, START_KEYS)), parse_time(_pick(r, END_KEYS)), str(_pick(r, TEXT_KEYS) or "").strip()] for r in items]
+    for i, row in enumerate(parsed):  # some models give only start times: the end is the next start
+        if row[1] is None and row[0] is not None:
+            nxt = next((p[0] for p in parsed[i + 1:] if p[0] is not None and p[0] > row[0]), None)
+            row[1] = nxt if nxt is not None else row[0] + 5
+    rows = []
+    for a, b, text in parsed:
+        if a is None or b is None or not text or b <= a:
             dropped += 1
         else:
-            rows.append((a, b, t))
+            rows.append((a, b, text))
     if not rows:
         return [], "none", dropped
     starts = [a for a, _, _ in rows]
@@ -60,10 +108,16 @@ def transcribe_video(brain, url, duration=None, chunk=CHUNK_SECONDS, max_chunks=
         end = offset + chunk if duration is None else min(offset + chunk, duration)
         clip_len = end - offset
         try:
-            obj = brain.ask_json("transcribe", SYSTEM, _prompt(clip_len), video_url=url, start=offset, end=end, max_tokens=16000)
-            raw = obj.get("segments") if isinstance(obj, dict) else None
-            if not isinstance(raw, list):
-                raise LLMError("The AI's transcript had an unexpected format.", "parse")
+            prompt = _prompt(clip_len)
+            obj = brain.ask_json("transcribe", SYSTEM, prompt, video_url=url, start=offset, end=end, max_tokens=16000)
+            raw = extract_segments(obj)
+            if raw is None:  # wrong shape: log what arrived (redacted), ask once more with the exact shape
+                log.warning("transcribe: unexpected shape (%s); excerpt: %s", describe(obj), redact(json.dumps(obj, default=str)[:300]))
+                obj = brain.ask_json("transcribe", SYSTEM, prompt + RETRY_HINT, video_url=url, start=offset, end=end, max_tokens=16000)
+                raw = extract_segments(obj)
+                if raw is None:
+                    log.warning("transcribe: still wrong shape (%s); excerpt: %s", describe(obj), redact(json.dumps(obj, default=str)[:300]))
+                    raise LLMError(f"The AI's transcript had an unexpected format ({describe(obj)}).", "parse")
         except LLMError as exc:
             if i == 0:
                 raise

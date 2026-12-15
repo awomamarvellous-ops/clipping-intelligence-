@@ -1,10 +1,17 @@
-# Clip Intelligence v0.4: send a link, get clips
+# Clip Intelligence v0.4.1: send a link, get clips
 
 Paste a public YouTube link (Telegram or website). The server transcribes it with Gemini, finds clip candidates
 with a small team of AI agents, checks every timestamp and score in code, and messages you when it's done.
 No transcript upload needed (upload is still the fallback). Built on v0.3.1; nothing removed.
 
-## What's new
+## v0.4.1 hotfix (from your first real run)
+`/aicheck` passed but a real link failed with "The AI's transcript had an unexpected format". The reply had a shape my
+code didn't expect. Fixed: the reader now accepts a bare list, other key names (transcript, captions, ...), nested
+objects, alternate field names (start_time, content, ...) and start-only timestamps; a wrong shape is retried once with
+the exact shape requested; if it still fails the message names the shape (never the content) and the server log keeps a
+redacted excerpt. The "Retry auto" button now really re-queues a waiting job. No database change needed.
+
+## What's new in v0.4
 - **Automatic transcription:** Gemini watches the public YouTube link itself in 10-minute slices (an official Google
   feature; we never download video). Times are shifted to the whole video and sanity-checked.
 - **Agent team:** Scout (finds candidates) -> Judge (scores 7 weighted dimensions; the total is computed in code,
@@ -56,10 +63,10 @@ main.py service.py bot.py ui.py tg.py pipeline.py jobs.py selfcheck.py db.py you
 **llm.py** (providers, cost guard) **transcribe.py** (auto transcripts) **agents.py** (Scout/Judge/Hook)
 index.html app.js style.css manifest.json icon.svg
 schema.sql migration_v02.sql migration_v03.sql **migration_v04.sql** fix_permissions.sql
-test_v02.py test_v03.py test_v031.py **test_v04.py** AUDIT_v0.2.md
+test_v02.py test_v03.py test_v031.py **test_v04.py** test_v041.py AUDIT_v0.2.md
 
 ## Verified vs NOT verified
-Verified by 178 automated tests (177 passed, 1 skipped: it needs FastAPI): request shapes for Gemini/Anthropic,
+Verified by 188 automated tests (187 passed, 1 skipped: it needs FastAPI): request shapes for Gemini/Anthropic,
 error classification and retries, transcription slicing and timestamp normalisation, agent validation and scoring,
 the full link-to-clips flow, fallbacks, budget guard, decisions/library, authorization and isolation, Telegram
 screens (button limits, escaping), config checks.

@@ -88,7 +88,7 @@ async def lifespan(app):
     stop.set()
 
 
-app = FastAPI(title="Clip Intelligence API", version="0.3.1", lifespan=lifespan)
+app = FastAPI(title="Clip Intelligence API", version="0.4.1", lifespan=lifespan)
 
 
 def current_user(authorization: str = Header(default="")) -> str:
@@ -119,7 +119,7 @@ def health():
     if time.monotonic() - _health["at"] > 30:  # re-check so fixing the database shows up without a restart
         DB_GAPS[:] = selfcheck.missing_tables(svc.db)
         _health["at"] = time.monotonic()
-    return {"ok": not DB_GAPS, "version": "0.3.1", "database": "ok" if not DB_GAPS else "problems",
+    return {"ok": not DB_GAPS, "version": "0.4.1", "database": "ok" if not DB_GAPS else "problems",
             "database_problems": DB_GAPS,
             "telegram": bool(bot), "telegram_mode": MODE if bot else None,
             "youtube_api_key": bool(os.getenv("YOUTUBE_API_KEY")),
