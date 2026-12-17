@@ -3,7 +3,9 @@
 v0.2 implements a real, honest first stage: a TRANSCRIPT AUDIT (timing integrity, coverage,
 issues). It does NOT detect moments or recommend clips; that engine is not implemented yet.
 Clip bounds validation and segment snapping are implemented so v0.3 has a verified base."""
-from db import now_iso
+from datetime import timedelta
+
+from db import now_iso, parse_ts
 from transcript import sanitize_segments
 
 ENGINE, VERSION = "transcript_audit", "0.4"
@@ -95,17 +97,40 @@ def _set(db, job_id, **vals):
     return db.update("analysis_jobs", {"id": job_id}, vals)[0]
 
 
+def _transient(exc):
+    return getattr(exc, "kind", None) in ("rate_limit", "unavailable")
+
+
+def _retry_later(svc, job, exc, what):
+    """A temporary AI failure is retried automatically with a growing delay, up to max_attempts. Returns the job, or None."""
+    attempts = job.get("attempts") or 1
+    if _transient(exc) and attempts < svc.limits.max_attempts:
+        delay = 60 * 2 ** (attempts - 1)
+        return _set(svc.db, job["id"], status="queued", run_after=(svc.clock() + timedelta(seconds=delay)).isoformat(),
+                    error=f"Temporary AI problem during {what}; retrying automatically. ({exc})"[:300])
+    return None
+
+
 def run_job(svc, job_id: str):
     """Claim a queued job and run the whole flow: (auto-transcribe) -> audit -> find clips -> store.
     Safe to call twice. Every path ends in a visible state; a transcript, once saved, is never lost."""
     from llm import LLMError
     db = svc.db
-    claimed = db.update("analysis_jobs", {"id": job_id, "status": "queued"}, {"status": "analysing", "started_at": now_iso()})
-    if not claimed:
+    rows = db.select("analysis_jobs", {"id": job_id})
+    if not rows or rows[0]["status"] != "queued":
         return None
+    if rows[0].get("run_after") and parse_ts(rows[0]["run_after"]) > svc.clock():
+        return None  # waiting out a retry delay
+    claimed = db.update("analysis_jobs", {"id": job_id, "status": "queued"},
+                        {"status": "analysing", "started_at": now_iso(), "heartbeat_at": now_iso(),
+                         "attempts": (rows[0].get("attempts") or 0) + 1, "run_after": None})
+    if not claimed:
+        return None  # another worker claimed it first
     job = claimed[0]
     user, vid = job["user_id"], job["video_id"]
-    brain, notes, source_note = svc.make_brain(user, job_id), [], None
+    brain, notes = svc.make_brain(user, job_id), []
+    if brain:
+        brain.beat = lambda: db.update("analysis_jobs", {"id": job_id}, {"heartbeat_at": now_iso()})
     try:
         video = db.select("videos", {"id": vid})[0]
         tx = svc.latest_transcript(user, vid)
@@ -115,11 +140,16 @@ def run_job(svc, job_id: str):
             from transcribe import transcribe_video
             _set(db, job_id, status="transcribing")
             try:
-                res = transcribe_video(brain, video["url"], video.get("duration_seconds"))
+                from transcribe import CHUNK_SECONDS
+                max_chunks = -(-svc.limits.max_video_minutes * 60 // CHUNK_SECONDS)   # never transcribe past the length limit
+                res = transcribe_video(brain, video["url"], video.get("duration_seconds"), max_chunks=max_chunks)
                 llm = brain.roles["transcribe"]
                 tx = svc.save_auto_transcript(user, vid, res, llm.provider, llm.model)
                 notes += res["notes"]
             except LLMError as exc:
+                retry = _retry_later(svc, job, exc, "transcription") if tx is None else None
+                if retry:
+                    return retry
                 if exc.kind in ("budget", "quota", "rate_limit") and tx is None:
                     return _set(db, job_id, status="failed", error=str(exc)[:300], finished_at=now_iso())
                 if tx is None:
@@ -157,6 +187,9 @@ def run_job(svc, job_id: str):
                     out = find_clips(brain, tx_for_ai, video.get("duration_seconds"), length)
                 except LLMError as exc:
                     payload["llm"] = brain.meter.summary()
+                    retry = _retry_later(svc, job, exc, "the clip search")
+                    if retry:
+                        return retry
                     return _set(db, job_id, status="failed", error=f"Clip search failed: {exc}"[:300], finished_at=now_iso())
                 clips, clip_engine = out["clips"], "ok"
                 payload["agent_stats"], payload["transcript"]["notes"] = out["stats"], payload["transcript"]["notes"] + out["notes"]

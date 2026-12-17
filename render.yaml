@@ -1,0 +1,28 @@
+# Render blueprint: the deployment, written down. Optional: your existing service already works.
+# Secrets are never stored here (sync: false means "enter it in the Render dashboard").
+services:
+  - type: web
+    name: clipping-intelligence
+    runtime: python
+    plan: free              # free services sleep when idle. For a bot that must answer instantly, use an always-on plan.
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - {key: SUPABASE_URL, sync: false}
+      - {key: SUPABASE_ANON_KEY, sync: false}
+      - {key: SUPABASE_SECRET_KEY, sync: false}
+      - {key: GEMINI_API_KEY, sync: false}
+      - {key: TELEGRAM_BOT_TOKEN, sync: false}
+      - {key: TELEGRAM_BOT_USERNAME, sync: false}
+      - {key: ALLOWED_EMAILS, sync: false}
+      - {key: ADMIN_EMAILS, sync: false}
+      - {key: ADMIN_TELEGRAM_IDS, sync: false}
+      - {key: METRICS_TOKEN, sync: false}
+      - {key: PUBLIC_URL, sync: false}
+      - {key: TELEGRAM_MODE, value: polling}
+      - {key: LOG_FORMAT, value: json}
+      - {key: GEMINI_TIER, value: free}
+      - {key: LLM_MONTHLY_BUDGET_USD, value: "0"}
+      - {key: SINGLE_INSTANCE, value: "1"}

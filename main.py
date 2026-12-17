@@ -13,9 +13,14 @@ load_dotenv()
 import selfcheck  # noqa: E402
 
 selfcheck.clean_env(os.environ)  # strip stray spaces/quotes/newlines from pasted values
+import access  # noqa: E402
+import obs  # noqa: E402
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 for _h in logging.getLogger().handlers:
     _h.addFilter(selfcheck.RedactFilter())  # no token or key may ever reach the logs
+    if (os.getenv("LOG_FORMAT") or "text").lower() == "json":
+        _h.setFormatter(obs.JsonFormatter())  # one JSON object per line: searchable in any log tool
 for _noisy in ("httpx", "httpcore", "hpack", "h2"):
     logging.getLogger(_noisy).setLevel(logging.WARNING)  # httpx INFO lines print full URLs, incl. the bot token
 
@@ -29,7 +34,7 @@ from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPE
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
-from bot import Bot, poll_forever
+from bot import Bot, poll_forever  # noqa: E402
 from db import SupabaseDB
 from jobs import JobRunner
 from llm import build_roles
@@ -49,6 +54,10 @@ client = create_client(os.environ.get("SUPABASE_URL", ""), SECRET_KEY)
 svc = Service(SupabaseDB(client), MetadataResolver(os.getenv("YOUTUBE_API_KEY")))  # key is optional
 svc.roles = build_roles(os.environ)  # empty = AI not configured; the app still works without it
 svc.budget_usd = float(os.getenv("LLM_MONTHLY_BUDGET_USD") or 0)  # paid AI is blocked unless you raise this
+svc.limits = access.Limits.from_env(os.environ)
+ALLOWED = access.parse_list(os.getenv("ALLOWED_EMAILS"))   # empty = anyone who signs up (warned about at startup)
+ADMINS = access.parse_list(os.getenv("ADMIN_EMAILS"))
+AUTH_CACHE = access.TTLCache(ttl=60)                        # a login token is re-verified with Supabase at most once a minute
 runner = JobRunner(svc)
 svc.enqueue = runner.enqueue
 
@@ -57,9 +66,11 @@ BOT_USERNAME = os.getenv("TELEGRAM_BOT_USERNAME", "").lstrip("@")
 WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
 MODE = os.getenv("TELEGRAM_MODE", "polling")  # polling (no public URL needed) | webhook
 PUBLIC_URL = os.getenv("PUBLIC_URL", "").rstrip("/")
-bot = Bot(svc, Telegram(TOKEN), web_url=PUBLIC_URL) if TOKEN else None
+bot = Bot(svc, Telegram(TOKEN), web_url=PUBLIC_URL, admin_ids=access.parse_ids(os.getenv("ADMIN_TELEGRAM_IDS")),
+          allowed_emails=ALLOWED) if TOKEN else None
 if bot:
     runner.on_done = bot.notify_job
+    bot.worker_stats = runner.stats
 
 
 DB_GAPS: list[str] = []
@@ -71,7 +82,7 @@ async def lifespan(app):
     if DB_GAPS:
         log.error("DATABASE PROBLEMS: %s. %s", DB_GAPS, selfcheck.gap_advice(DB_GAPS))
     runner.recover()
-    runner.start()
+    runner.start(workers=max(1, int(os.getenv("WORKERS") or 1)))
     stop = threading.Event()
     if bot:
         try:
@@ -86,22 +97,40 @@ async def lifespan(app):
             log.exception("Telegram startup failed; the website still works")
     yield
     stop.set()
+    runner.stop()
 
 
-app = FastAPI(title="Clip Intelligence API", version="0.4.2", lifespan=lifespan)
+VERSION = "0.5.0"
+app = FastAPI(title="Clip Intelligence API", version=VERSION, lifespan=lifespan)
 
 
-def current_user(authorization: str = Header(default="")) -> str:
+def identity(authorization: str = Header(default="")) -> dict:
     token = authorization.removeprefix("Bearer ").strip()
     if not token:
         raise HTTPException(401, "Sign in to continue.")
-    try:
-        uid = client.auth.get_user(token).user.id
-    except Exception:
-        raise HTTPException(401, "Your session has expired. Sign in again.")
-    if not limiter.allow(f"api:{uid}", 120, 60):
+    ident = AUTH_CACHE.get(token)
+    if ident is None:
+        try:
+            u = client.auth.get_user(token).user
+            ident = {"id": u.id, "email": (u.email or "").lower()}
+        except Exception:
+            raise HTTPException(401, "Your session has expired. Sign in again.")
+        AUTH_CACHE.set(token, ident)
+    if not access.is_allowed(ident["email"], ALLOWED):
+        raise HTTPException(403, "This account isn't approved for this app yet. Ask the owner to add your email.")
+    if not limiter.allow(f"api:{ident['id']}", 120, 60):
         raise HTTPException(429, "Too many requests. Slow down a little.")
-    return uid
+    return ident
+
+
+def current_user(ident: dict = Depends(identity)) -> str:
+    return ident["id"]
+
+
+def admin_user(ident: dict = Depends(identity)) -> str:
+    if ident["email"] not in ADMINS:
+        raise HTTPException(404, "Not found")  # don't reveal that admin endpoints exist
+    return ident["id"]
 
 
 def run(fn, *a, **kw):
@@ -111,15 +140,58 @@ def run(fn, *a, **kw):
         raise HTTPException(exc.status, str(exc))
 
 
+@app.middleware("http")
+async def guard(request: Request, call_next):
+    """Every request: size limit, per-IP rate limit, request id, security headers, one access-log line (no query string)."""
+    rid = secrets.token_hex(6)
+    ip = access.client_ip(request.headers, request.client.host if request.client else None)
+    cl = request.headers.get("content-length")
+    if cl and cl.isdigit() and int(cl) > access.MAX_BODY_BYTES:
+        return JSONResponse({"detail": "Request too large."}, status_code=413)
+    if request.url.path != "/healthz" and not limiter.allow(f"ip:{ip}", 300, 60):
+        obs.inc("http_rate_limited")
+        return JSONResponse({"detail": "Too many requests from this address."}, status_code=429)
+    t0 = time.perf_counter()
+    response = await call_next(request)
+    for k, v in access.security_headers(request.headers.get("x-forwarded-proto", "https") == "https").items():
+        response.headers.setdefault(k, v)
+    response.headers["X-Request-ID"] = rid
+    obs.inc("http_requests")
+    log.info("request", extra={"rid": rid, "path": request.url.path, "status": response.status_code,
+                               "ms": int((time.perf_counter() - t0) * 1000)})
+    return response
+
+
 _health = {"at": 0.0}
+
+
+def _refresh_gaps(force=False):
+    if force or time.monotonic() - _health["at"] > 30:  # re-check so fixing the database shows up without a restart
+        DB_GAPS[:] = selfcheck.missing_tables(svc.db)
+        _health["at"] = time.monotonic()
+
+
+@app.get("/healthz")
+def healthz():
+    """Liveness: the process is up. No database call, so a database outage can't make the platform restart us."""
+    return {"ok": True}
+
+
+@app.get("/readyz")
+def readyz():
+    """Readiness: database reachable and the worker thread alive."""
+    _refresh_gaps()
+    worker = runner.stats()
+    ok = not DB_GAPS and worker["alive"]
+    return JSONResponse({"ok": ok, "database": "ok" if not DB_GAPS else "problems", "worker": worker},
+                        status_code=200 if ok else 503)
 
 
 @app.get("/health")
 def health():
-    if time.monotonic() - _health["at"] > 30:  # re-check so fixing the database shows up without a restart
-        DB_GAPS[:] = selfcheck.missing_tables(svc.db)
-        _health["at"] = time.monotonic()
-    return {"ok": not DB_GAPS, "version": "0.4.2", "database": "ok" if not DB_GAPS else "problems",
+    _refresh_gaps()
+    return {"ok": not DB_GAPS, "version": VERSION, "database": "ok" if not DB_GAPS else "problems",
+            "worker": runner.stats(), "open_registration": not ALLOWED,
             "database_problems": DB_GAPS,
             "telegram": bool(bot), "telegram_mode": MODE if bot else None,
             "youtube_api_key": bool(os.getenv("YOUTUBE_API_KEY")),
@@ -188,6 +260,61 @@ def analyze(video_id: str, user: str = Depends(current_user)):
     return {"job": job, "created": created}
 
 
+@app.delete("/projects/{project_id}")
+def delete_project(project_id: str, user: str = Depends(current_user)):
+    return {"deleted_videos": run(svc.delete_project, user, project_id)}
+
+
+@app.delete("/videos/{video_id}")
+def delete_video(video_id: str, user: str = Depends(current_user)):
+    run(svc.delete_video, user, video_id)
+    return {"deleted": True}
+
+
+@app.get("/me")
+def me(ident: dict = Depends(identity)):
+    lim = svc.limits
+    return {"email": ident["email"], "admin": ident["email"] in ADMINS,
+            "limits": {"jobs_per_day": lim.max_jobs_per_day, "active_jobs": lim.max_active_jobs, "video_minutes": lim.max_video_minutes},
+            "ai": bool(svc.roles)}
+
+
+@app.get("/me/export")
+def export_me(user: str = Depends(current_user)):
+    return JSONResponse(svc.export_data(user), headers={"Content-Disposition": 'attachment; filename="clip-intelligence-export.json"'})
+
+
+@app.delete("/me")
+def delete_me(confirm: str = "", user: str = Depends(current_user)):
+    if confirm != "DELETE":
+        raise HTTPException(422, "Add ?confirm=DELETE to erase all your data. This can't be undone.")
+    counts = svc.delete_account_data(user)
+    try:
+        client.auth.admin.delete_user(user)   # also remove the login itself
+    except Exception:
+        log.warning("account data erased but the login could not be removed automatically", extra={"user": user})
+    return {"erased": counts}
+
+
+@app.get("/admin/status")
+def admin_status(user: str = Depends(admin_user)):
+    _refresh_gaps(force=True)
+    return {"version": VERSION, "database_problems": DB_GAPS, "worker": runner.stats(), **svc.ops_stats()}
+
+
+@app.get("/metrics")
+def metrics(authorization: str = Header(default="")):
+    token = os.getenv("METRICS_TOKEN", "")
+    if not token or not hmac.compare_digest(authorization.removeprefix("Bearer ").strip(), token):
+        raise HTTPException(404, "Not found")
+    from fastapi.responses import PlainTextResponse
+    st = svc.ops_stats()
+    gauges = {f"jobs_{k}": v for k, v in st["jobs_by_status"].items()}
+    gauges.update(oldest_queued_seconds=st["oldest_queued_seconds"], month_spend_usd=st["month_spend_usd"],
+                  worker_alive=int(runner.stats()["alive"]))
+    return PlainTextResponse(obs.render_metrics(gauges))
+
+
 @app.post("/projects/{project_id}/analyze")
 def analyze_project(project_id: str, user: str = Depends(current_user)):
     return {"jobs": run(svc.analyse_project, user, project_id)}
@@ -228,8 +355,8 @@ def usage(user: str = Depends(current_user)):
 
 # ---------- Telegram ----------
 @app.post("/telegram/link-token")
-def link_token(user: str = Depends(current_user)):
-    token = svc.create_link_token(user)
+def link_token(ident: dict = Depends(identity)):
+    token = svc.create_link_token(ident["id"], ident["email"])
     return {"token": token, "expires_in": 600,
             "deep_link": f"https://t.me/{BOT_USERNAME}?start=link_{token}" if BOT_USERNAME else None}
 

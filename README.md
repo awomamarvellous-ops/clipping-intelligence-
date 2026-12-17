@@ -1,8 +1,35 @@
-# Clip Intelligence v0.4.2: send a link, get clips
+# Clip Intelligence v0.5: production hardening
 
 Paste a public YouTube link (Telegram or website). The server transcribes it with Gemini, finds clip candidates
 with a small team of AI agents, checks every timestamp and score in code, and messages you when it's done.
 No transcript upload needed (upload is still the fallback). Built on v0.3.1; nothing removed.
+
+## v0.5: production hardening (read RUNBOOK.md and SECURITY.md)
+What was missing for production, found by auditing v0.4.2, and what changed:
+- **Anyone could sign up and spend your AI quota.** Now: `ALLOWED_EMAILS` allowlist (also re-checked on every Telegram message),
+  per-user caps (20 analyses/day, 5 active, videos up to 180 min, project/video caps), per-IP and per-user rate limits.
+- **Jobs lived in memory.** Now the database is the queue, with heartbeats, a stuck-job sweeper, automatic retry with a growing
+  delay for temporary AI errors, atomic claims (several workers or instances can't run a job twice), restart recovery.
+- **No way to delete or export.** Now: delete reel/project (website + Telegram, with confirmation), download my data, erase my data.
+- **Security/ops:** security headers + CSP, request size limit, auth-token cache, `/healthz` `/readyz` `/health` `/metrics`,
+  JSON logs with request ids, operator `/status` in Telegram and `/admin/status`, Telegram rate-limit handling, per-user locking,
+  schema-version tracking, pinned dependencies (from your known-good Render build), Render blueprint, CI file, runbook.
+
+### Upgrade steps (in this order; details in RUNBOOK.md)
+1. Supabase SQL editor: run `migration_v05.sql`.
+2. Render environment: set `ALLOWED_EMAILS` to YOUR email (comma-separate more), `ADMIN_EMAILS` to your email, `LOG_FORMAT=json`.
+   Optional: `ADMIN_TELEGRAM_IDS` (send `/whoami` to the bot), `METRICS_TOKEN` (16+ random characters).
+   **Check your email is spelled right before saving, or you lock yourself out.**
+3. Replace all files (keep your variables) and redeploy. Dependencies are now exactly pinned (`requirements.txt` + `constraints.txt`).
+4. Open `/readyz`: expect `"ok": true`. If it says problems, `/health` lists them.
+5. **Re-link Telegram once:** website -> Link Telegram -> tap the link. (Links made before v0.5 don't carry your email, so with an allowlist set the bot asks you to re-link.)
+6. In Supabase (Authentication settings) also turn off "allow new users to sign up" so strangers can't even create accounts. (Setting name may differ: check the dashboard.)
+7. Optional: put `ci.yml` at `.github/workflows/ci.yml` in your GitHub repo so tests run on every push.
+
+### Is it "production grade"? (honest answer)
+The code is now built and tested to production standards for a small deployment. Real production also needs things I cannot
+do or verify for you: always-on hosting (free services sleep), backups you have verified, an uptime monitor/alerts, and
+testing against real traffic. The scorecard in RUNBOOK.md section 9 lists each item as built, not done, or your decision.
 
 ## v0.4.2 fix (from your first real report)
 Transcription worked, but the report said "timestamps not usable" and no clips. Causes found in the numbers you sent:
@@ -75,10 +102,10 @@ main.py service.py bot.py ui.py tg.py pipeline.py jobs.py selfcheck.py db.py you
 **llm.py** (providers, cost guard) **transcribe.py** (auto transcripts) **agents.py** (Scout/Judge/Hook)
 index.html app.js style.css manifest.json icon.svg
 schema.sql migration_v02.sql migration_v03.sql **migration_v04.sql** fix_permissions.sql
-test_v02.py test_v03.py test_v031.py **test_v04.py** test_v041.py test_v042.py AUDIT_v0.2.md
+test_v02.py test_v03.py test_v031.py **test_v04.py** test_v041.py test_v042.py test_v05.py AUDIT_v0.2.md access.py obs.py constraints.txt render.yaml ci.yml RUNBOOK.md SECURITY.md migration_v05.sql
 
 ## Verified vs NOT verified
-Verified by 209 automated tests (208 passed, 1 skipped: it needs FastAPI): request shapes for Gemini/Anthropic,
+Verified by 270 automated tests (269 passed, 1 skipped: it needs FastAPI): request shapes for Gemini/Anthropic,
 error classification and retries, transcription slicing and timestamp normalisation, agent validation and scoring,
 the full link-to-clips flow, fallbacks, budget guard, decisions/library, authorization and isolation, Telegram
 screens (button limits, escaping), config checks.

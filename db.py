@@ -77,10 +77,12 @@ class MemoryDB:
                 r.update(copy.deepcopy(values))
             return copy.deepcopy(hit)
 
-    def delete(self, table, where):
+    def delete(self, table, where, in_=None):
         with self.lock:
+            if in_ and not in_[1]:
+                return
             rows = self.t.get(table, [])
-            self.t[table] = [r for r in rows if not self._match(r, where, None)]
+            self.t[table] = [r for r in rows if not self._match(r, where, in_)]
 
 
 class SupabaseDB:
@@ -111,5 +113,7 @@ class SupabaseDB:
     def update(self, table, where, values):
         return self._filter(self.c.table(table).update(values), where).execute().data
 
-    def delete(self, table, where):
-        self._filter(self.c.table(table).delete(), where).execute()
+    def delete(self, table, where, in_=None):
+        if in_ and not in_[1]:
+            return
+        self._filter(self.c.table(table).delete(), where, in_).execute()

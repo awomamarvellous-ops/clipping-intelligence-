@@ -253,8 +253,8 @@ class Meter:
 
 
 class Brain:
-    def __init__(self, roles, meter):
-        self.roles, self.meter = roles, meter
+    def __init__(self, roles, meter, beat=None):
+        self.roles, self.meter, self.beat = roles, meter, beat  # beat(): tells the job runner this job is still alive
 
     def has(self, *roles):
         return all(r in self.roles for r in roles)
@@ -264,8 +264,12 @@ class Brain:
         if not llm:
             raise LLMError(f"No AI is configured for the '{role}' role.", "not_configured")
         self.meter.check(llm)
+        if self.beat:
+            self.beat()
         res = llm.generate(system, prompt, **kw)
         self.meter.record(role, llm, res)
+        if self.beat:
+            self.beat()
         return res
 
     def ask_json(self, role, system, prompt, **kw):

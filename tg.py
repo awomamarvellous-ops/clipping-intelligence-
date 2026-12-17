@@ -2,6 +2,7 @@
 import html as _html
 import logging
 import re
+import time
 
 log = logging.getLogger("tg")
 
@@ -13,11 +14,14 @@ COMMANDS = [
 
 
 class TelegramError(Exception):
-    pass
+    def __init__(self, message, code=None, retry_after=None):
+        super().__init__(message)
+        self.code, self.retry_after = code, retry_after
 
 
 class Telegram:
-    def __init__(self, token: str, http=None):
+    def __init__(self, token: str, http=None, sleep=time.sleep):
+        self.sleep = sleep
         if http is None:
             import httpx
             http = httpx
@@ -25,11 +29,20 @@ class Telegram:
         self.files = f"https://api.telegram.org/file/bot{token}"
 
     def call(self, method, _t=40, **params):
-        r = self.http.post(f"{self.api}/{method}", json=params, timeout=_t)
-        data = r.json()
-        if not data.get("ok"):
-            raise TelegramError(data.get("description", "Telegram error"))
-        return data["result"]
+        """One Bot API call. If Telegram says 'too many requests' we wait as long as it asks (bounded) and retry."""
+        for attempt in range(3):
+            r = self.http.post(f"{self.api}/{method}", json=params, timeout=_t)
+            data = r.json()
+            if data.get("ok"):
+                return data["result"]
+            retry_after = (data.get("parameters") or {}).get("retry_after")
+            err = TelegramError(data.get("description", "Telegram error"), data.get("error_code"), retry_after)
+            if err.code == 429 and attempt < 2:
+                log.warning("Telegram rate limit on %s; waiting %ss", method, retry_after or 1)
+                self.sleep(min(float(retry_after or 1), 30))
+                continue
+            raise err
+        raise TelegramError("Telegram call failed")
 
     @staticmethod
     def _plain(text):
@@ -44,6 +57,8 @@ class Telegram:
         """Send/edit with two safety nets: drop URL buttons Telegram rejects, and fall back to plain
         text if the HTML can't be parsed. A screen should degrade, never disappear."""
         def params(txt, kb, html):
+            if len(txt) > 4096:  # Telegram's hard limit; a cut message beats a lost one
+                txt = txt[:4000] + "\n…"
             p = dict(base, text=txt, link_preview_options={"is_disabled": True})
             if html:
                 p["parse_mode"] = "HTML"

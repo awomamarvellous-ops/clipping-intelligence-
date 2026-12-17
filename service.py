@@ -5,6 +5,7 @@ import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 
+from access import Limits
 from db import now_iso, parse_ts
 from transcript import TranscriptError, parse_transcript
 from youtube import parse_video_id
@@ -36,6 +37,7 @@ class Service:
         self.db, self.resolve = db, resolver
         self.enqueue = enqueue or (lambda job_id: None)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.limits = Limits()
         self.roles: dict = {}      # AI roles (see llm.build_roles); empty = AI not configured
         self.budget_usd = 0.0      # monthly cap for PAID AI; $0 means paid AI can never run
 
@@ -61,6 +63,8 @@ class Service:
         name = (name or "").strip()
         if not name:
             raise ServiceError("Give the project a name.", 422)
+        if len(self.db.select("projects", {"owner_id": user}, cols="id")) >= self.limits.max_projects:
+            raise ServiceError(f"You've reached the limit of {self.limits.max_projects} projects. Delete one first.", 429)
         return self.db.insert("projects", {"owner_id": user, "name": name[:120],
                                            "topic": (topic or "").strip()[:200] or None})
 
@@ -107,6 +111,10 @@ class Service:
                 results.append({"url": url, "ok": False, "reason": "Not a valid YouTube video link."})
 
         ids = list(dict.fromkeys(v for _, v, _ in plan))
+        have = {l["video_id"] for l in self.db.select("project_videos", {"project_id": project_id})}
+        already = {r["youtube_id"] for r in self.db.select("videos", in_=("youtube_id", ids), cols="id,youtube_id") if r["id"] in have}
+        if len(have) + len([i for i in ids if i not in already]) > self.limits.max_videos_per_project:
+            raise ServiceError(f"A project can hold at most {self.limits.max_videos_per_project} videos.", 429)
         known = {r["youtube_id"]: r for r in self.db.select("videos", in_=("youtube_id", ids))}
         new_ids = [i for i in ids if i not in known]
         found, rejected = self.resolve(new_ids) if new_ids else ({}, set())
@@ -239,6 +247,16 @@ class Service:
                     j = self.db.update("analysis_jobs", {"id": j["id"]}, {"status": "queued", "error": None})[0]
                     self.enqueue(j["id"])
                 return j, False
+        video = self.get_video(user, video_id)
+        cap = self.limits.max_video_minutes * 60
+        if video.get("duration_seconds") and video["duration_seconds"] > cap:
+            raise ServiceError(f"This video is longer than the {self.limits.max_video_minutes}-minute limit.", 422)
+        mine_jobs = self.db.select("analysis_jobs", {"user_id": user}, cols="status,created_at")
+        if sum(1 for j in mine_jobs if j["status"] in ACTIVE) >= self.limits.max_active_jobs:
+            raise ServiceError(f"You already have {self.limits.max_active_jobs} analyses running or waiting. Let some finish first.", 429)
+        day_start = self.clock().replace(hour=0, minute=0, second=0, microsecond=0)
+        if sum(1 for j in mine_jobs if parse_ts(j["created_at"]) >= day_start) >= self.limits.max_jobs_per_day:
+            raise ServiceError(f"Daily limit reached ({self.limits.max_jobs_per_day} analyses per day). Try again tomorrow.", 429)
         mine = {p["id"] for p in self.db.select("projects", {"owner_id": user})}
         pid = next(l["project_id"] for l in self.db.select("project_videos", {"video_id": video_id}) if l["project_id"] in mine)
         try:
@@ -268,7 +286,16 @@ class Service:
                 continue  # already analysed, running or waiting: reuse, don't redo
             if not (self.can_transcribe or self.latest_transcript(user, v["id"])):
                 continue  # nothing can run yet; the user will add a transcript
-            job, created = self.request_analysis(user, v["id"])
+            try:
+                job, created = self.request_analysis(user, v["id"])
+            except ServiceError as exc:  # over a limit: say so instead of failing the whole batch
+                r["skipped"] = str(exc)
+                if exc.status == 429:
+                    for rest in results[results.index(r) + 1:]:
+                        if rest.get("ok") and rest.get("video") and not rest.get("duplicate"):
+                            rest["skipped"] = str(exc)
+                    break
+                continue
             if created:
                 r["job"] = job["status"]
                 jobs.append(job)
@@ -385,13 +412,13 @@ class Service:
     def _hash(token):
         return hashlib.sha256(token.encode()).hexdigest()
 
-    def create_link_token(self, user):
+    def create_link_token(self, user, email=None):
         live = [t for t in self.db.select("link_tokens", {"user_id": user, "used_at": None})
                 if parse_ts(t["expires_at"]) > self.clock()]
         if len(live) >= 5:
             raise ServiceError("You already have several unused link codes. Use the latest one or wait a few minutes.", 429)
         token = secrets.token_urlsafe(12)
-        self.db.insert("link_tokens", {"token_hash": self._hash(token), "user_id": user, "used_at": None,
+        self.db.insert("link_tokens", {"token_hash": self._hash(token), "user_id": user, "used_at": None, "email": email,
                                        "expires_at": (self.clock() + timedelta(seconds=LINK_TTL_SECONDS)).isoformat()})
         return token
 
@@ -412,10 +439,11 @@ class Service:
         existing = self.db.select("telegram_links", {"tg_user_id": tg_user_id})
         if existing:
             self.db.update("telegram_links", {"tg_user_id": tg_user_id},
-                           {"user_id": row["user_id"], "chat_id": chat_id, "state": {}, "prefs": dict(DEFAULT_PREFS)})
+                           {"user_id": row["user_id"], "chat_id": chat_id, "state": {}, "prefs": dict(DEFAULT_PREFS),
+                            "email": row.get("email")})
         else:
             self.db.insert("telegram_links", {"tg_user_id": tg_user_id, "user_id": row["user_id"], "chat_id": chat_id,
-                                              "state": {}, "prefs": dict(DEFAULT_PREFS)})
+                                              "state": {}, "prefs": dict(DEFAULT_PREFS), "email": row.get("email")})
         return row["user_id"]
 
     def get_link(self, tg_user_id):
@@ -437,3 +465,73 @@ class Service:
     def links_for_user(self, user):
         return [{**l, "prefs": {**DEFAULT_PREFS, **(l.get("prefs") or {})}}
                 for l in self.db.select("telegram_links", {"user_id": user})]
+
+    # ---------- data lifecycle ----------
+    def _purge_user_video(self, user, video_id):
+        """Delete everything THIS user has for a video (transcripts, jobs, results, clips, decisions). Others' data is untouched."""
+        clips = [c["id"] for c in self.db.select("clip_recommendations", {"user_id": user, "video_id": video_id}, cols="id")]
+        self.db.delete("editorial_decisions", {"user_id": user}, in_=("clip_id", clips))
+        for table in ("clip_recommendations", "analysis_results", "analysis_jobs", "transcripts"):
+            self.db.delete(table, {"user_id": user, "video_id": video_id})
+
+    def _still_in_a_project(self, user, video_id):
+        mine = {p["id"] for p in self.db.select("projects", {"owner_id": user}, cols="id")}
+        return any(l["project_id"] in mine for l in self.db.select("project_videos", {"video_id": video_id}))
+
+    def delete_video(self, user, video_id):
+        """Remove a reel from ALL of the user's projects and delete the user's analysis of it."""
+        self.get_video(user, video_id)
+        for p in self.db.select("projects", {"owner_id": user}, cols="id"):
+            self.db.delete("project_videos", {"project_id": p["id"], "video_id": video_id})
+        self._purge_user_video(user, video_id)
+
+    def delete_project(self, user, project_id):
+        self.get_project(user, project_id)
+        vids = [l["video_id"] for l in self.db.select("project_videos", {"project_id": project_id})]
+        self.db.delete("project_videos", {"project_id": project_id})
+        self.db.delete("projects", {"id": project_id, "owner_id": user})
+        for v in vids:  # a reel that is in no other project of this user is deleted with its analysis
+            if not self._still_in_a_project(user, v):
+                self._purge_user_video(user, v)
+        return len(vids)
+
+    def export_data(self, user):
+        """Everything this user owns, as plain JSON (their data, their right to take it with them)."""
+        projects = self.db.select("projects", {"owner_id": user})
+        links = self.db.select("project_videos", in_=("project_id", [p["id"] for p in projects]))
+        vids = self.db.select("videos", in_=("id", list({l["video_id"] for l in links})))
+        clips = self.db.select("clip_recommendations", {"user_id": user})
+        return {"exported_at": now_iso(), "projects": projects, "project_videos": links, "videos": vids,
+                "transcripts": self.db.select("transcripts", {"user_id": user}),
+                "analysis_jobs": self.db.select("analysis_jobs", {"user_id": user}),
+                "analysis_results": self.db.select("analysis_results", {"user_id": user}),
+                "clips": clips, "decisions": self.db.select("editorial_decisions", {"user_id": user}),
+                "telegram_links": [{k: v for k, v in l.items() if k != "state"} for l in self.db.select("telegram_links", {"user_id": user})]}
+
+    def delete_account_data(self, user):
+        """Erase everything the user owns. AI usage rows are kept for the cost log but anonymised."""
+        counts = {"projects": len(self.db.select("projects", {"owner_id": user}, cols="id"))}
+        for p in self.db.select("projects", {"owner_id": user}, cols="id"):
+            self.delete_project(user, p["id"])
+        for table in ("editorial_decisions", "clip_recommendations", "analysis_results", "analysis_jobs", "transcripts",
+                      "telegram_links", "link_tokens"):
+            self.db.delete(table, {"user_id": user})
+        self.db.update("llm_usage", {"user_id": user}, {"user_id": None})
+        return counts
+
+    # ---------- operations ----------
+    def ops_stats(self):
+        rows = self.db.select("analysis_jobs", order="created_at", desc=True, limit=500, cols="status,created_at,finished_at")
+        now = self.clock()
+        by_status, oldest = {}, 0.0
+        for r in rows:
+            by_status[r["status"]] = by_status.get(r["status"], 0) + 1
+            if r["status"] == "queued":
+                oldest = max(oldest, (now - parse_ts(r["created_at"])).total_seconds())
+        day = now.timestamp() - 86400
+        recent = [r for r in rows if parse_ts(r["created_at"]).timestamp() >= day]
+        from llm import Meter
+        return {"jobs_by_status": by_status, "oldest_queued_seconds": int(oldest),
+                "completed_24h": sum(1 for r in recent if r["status"] == "completed"),
+                "failed_24h": sum(1 for r in recent if r["status"] == "failed"),
+                "month_spend_usd": round(Meter(self.db, None, None, self.budget_usd).month_spend(), 4)}

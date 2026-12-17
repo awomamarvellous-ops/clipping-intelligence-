@@ -149,7 +149,11 @@ async function dashboard() {
     <h2>Telegram</h2>
     <p class="muted">Use the same projects and results from Telegram.</p>
     <button id="tg" class="secondary">Link Telegram</button>
-    <div id="tgbox"></div>`;
+    <div id="tgbox"></div>
+    <h2>Your data</h2>
+    <p class="muted">Download everything you’ve stored, or erase it all. Erasing can’t be undone.</p>
+    <div class="row"><button id="export" class="secondary">Download my data</button><button id="erase" class="secondary">Erase all my data</button></div>
+    <p class="err" id="dataerr"></p>`;
   const name = view.querySelector("#name"), btn = view.querySelector("#create"), err = view.querySelector("#err");
   name.oninput = () => (btn.disabled = !name.value.trim());
   const load = async () => {
@@ -167,6 +171,23 @@ async function dashboard() {
       name.value = ""; view.querySelector("#topic").value = "";
     } catch (e) { err.textContent = e.message; btn.disabled = false; return; }
     load();
+  };
+  view.querySelector("#export").onclick = async () => {
+    const de = view.querySelector("#dataerr"); de.textContent = "";
+    try {
+      const { data } = await sb.auth.getSession();
+      const res = await fetch("/me/export", { headers: { Authorization: "Bearer " + data.session.access_token } });
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `Request failed (${res.status})`);
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(await res.blob()); a.download = "clip-intelligence-export.json";
+      document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    } catch (e) { de.textContent = e.message; }
+  };
+  view.querySelector("#erase").onclick = async () => {
+    const de = view.querySelector("#dataerr"); de.textContent = "";
+    if (window.prompt("This erases ALL your projects, transcripts and cuts, and your login. Type DELETE to confirm.") !== "DELETE") return;
+    try { await api("/me?confirm=DELETE", { method: "DELETE" }); await sb.auth.signOut(); location.hash = "#/login"; route(); }
+    catch (e) { de.textContent = e.message; }
   };
   view.querySelector("#tg").onclick = async () => {
     const box = view.querySelector("#tgbox");
@@ -186,7 +207,7 @@ async function project(id) {
     <p class="muted">Paste one or more YouTube links. Optional title: <code>link | My title</code> (marked unverified).</p>
     <textarea id="urls" placeholder="https://www.youtube.com/watch?v=…"></textarea>
     ${AI ? `<label class="muted"><input type="checkbox" id="auto" checked style="width:auto"> Start automatically: AI transcribes and finds clips (public videos only)</label>` : `<p class="muted">AI isn’t set up on this server, so you’ll add transcripts by hand.</p>`}
-    <div class="row" style="margin:.75rem 0"><button id="add" disabled>Add videos</button><button id="all" class="secondary">Analyse all ready</button></div>
+    <div class="row" style="margin:.75rem 0"><button id="add" disabled>Add videos</button><button id="all" class="secondary">Analyse all ready</button><button id="delproj" class="secondary">Delete project</button></div>
     <p class="err" id="err"></p><div id="results"></div>
     <h2>Videos in this project</h2><div id="videos"></div>`;
   const urls = view.querySelector("#urls"), add = view.querySelector("#add"), err = view.querySelector("#err");
@@ -206,6 +227,7 @@ async function project(id) {
           <div class="badge ${running ? "" : ready ? "ready" : "missing"}">${running ? "Working: " + esc(STATUS[st]) + "…" : ready ? "Transcript ready" : "Can’t analyse yet: no transcript"}</div>
           ${st ? `<div class="muted">Analysis: ${esc(STATUS[st] || st)}${(st === "failed" || st === "waiting_for_transcript") && job.error ? " · " + esc(job.error) : ""}</div>` : ""}
           <div class="row" style="margin-top:.4rem">
+          <button class="delvid secondary" data-id="${esc(v.id)}">Delete</button>
           ${st === "completed" ? `<a class="btn" href="#/job/${esc(job.id)}">View report</a>` : ""}
           ${ready && !running ? `<button class="analyse secondary" data-id="${esc(v.id)}">${st === "completed" ? "Re-run audit" : "Analyse"}</button>` : ""}
           </div>
@@ -219,6 +241,11 @@ async function project(id) {
 
       if (vids.some(v => v.latest_job && ACTIVE.includes(v.latest_job.status))) poll(load); else stopPolling();
 
+      box.querySelectorAll(".delvid").forEach(b => b.onclick = async () => {
+        if (!window.confirm("Delete this reel and your transcript, cuts and decisions for it?")) return;
+        try { await api(`/videos/${b.dataset.id}`, { method: "DELETE" }); load(); }
+        catch (e) { err.textContent = e.message; }
+      });
       box.querySelectorAll(".analyse").forEach(b => b.onclick = async () => {
         b.disabled = true; err.textContent = "";
         try { await api(`/videos/${b.dataset.id}/analyze`, { method: "POST" }); load(); }
@@ -253,6 +280,11 @@ async function project(id) {
       urls.value = ""; load();
     } catch (e) { err.textContent = e.message; }
     add.textContent = "Add videos"; add.disabled = !urls.value.trim();
+  };
+  view.querySelector("#delproj").onclick = async () => {
+    if (!window.confirm("Delete this project and your analysis of reels that are only in it? This can’t be undone.")) return;
+    try { await api(`/projects/${id}`, { method: "DELETE" }); location.hash = "#/"; }
+    catch (e) { err.textContent = e.message; }
   };
   view.querySelector("#all").onclick = async () => {
     err.textContent = "";

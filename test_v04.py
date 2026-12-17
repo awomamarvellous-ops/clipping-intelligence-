@@ -539,18 +539,27 @@ class FullFlow(unittest.TestCase):
         self.run.drain()
         self.assertEqual(self.svc.db.select("analysis_jobs", order="created_at")[-1]["status"], "completed")
 
-    def test_clip_search_failure_keeps_the_transcript_and_retry_skips_transcription(self):
+    def test_clip_search_failure_retries_automatically_then_fails_and_keeps_the_transcript(self):
         self.world.scout_error = LLMError("busy", "unavailable")
         self.bot.handle_update(msg(1, url(A)))
         self.run.drain()
-        self.assertEqual(self.svc.db.select("analysis_jobs")[0]["status"], "failed")
-        self.assertIn("Clip search failed", self.svc.db.select("analysis_jobs")[0]["error"])
-        self.assertEqual(len(self.svc.db.select("transcripts")), 1)
+        job = self.svc.db.select("analysis_jobs")[0]
+        self.assertEqual(job["status"], "queued")                       # temporary error: retried, not failed
+        self.assertIn("retrying automatically", job["error"])
+        self.assertEqual(job["attempts"], 1)
+        self.run.drain()
+        self.assertEqual(self.svc.db.select("analysis_jobs")[0]["status"], "queued")   # the delay has not elapsed: no early retry
+        self.svc.db.update("analysis_jobs", {"id": job["id"]}, {"run_after": "2000-01-01T00:00:00+00:00"})
+        self.run.drain()                                                  # second and last attempt
+        job = self.svc.db.select("analysis_jobs")[0]
+        self.assertEqual((job["status"], job["attempts"]), ("failed", 2))
+        self.assertIn("Clip search failed", job["error"])
+        self.assertEqual(len(self.svc.db.select("transcripts")), 1)      # transcript kept
         self.world.scout_error = None
         n = sum(1 for e in self.world.log if e[0] == "transcribe")
         self.svc.request_analysis("u1", vid(self.svc)["id"])
         self.run.drain()
-        self.assertEqual(sum(1 for e in self.world.log if e[0] == "transcribe"), n)
+        self.assertEqual(sum(1 for e in self.world.log if e[0] == "transcribe"), n)   # retry skips transcription
         self.assertTrue(self.svc.list_clips("u1", vid(self.svc)["id"]))
 
     def test_uploaded_untimed_text_gets_timestamps_automatically(self):

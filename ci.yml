@@ -1,0 +1,23 @@
+# Continuous integration. GitHub only runs workflows stored at .github/workflows/ci.yml:
+# create that path in your repo and paste this file there. Every push then runs the tests.
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - uses: actions/setup-node@v4
+        with: {node-version: "20"}
+      - run: pip install -r requirements.txt
+      - run: python -m compileall -q .
+      - run: node --check app.js
+      - run: python -m unittest discover -p "test_*.py"
+      - name: No secrets in the repository
+        run: |
+          if grep -rIE "sb_secret_[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|bot[0-9]{8,}:[A-Za-z0-9_-]{30,}" \
+              --exclude-dir=.git --exclude="test_*.py" --exclude=selfcheck.py .; then
+            echo "A secret-looking value is committed. Remove it and rotate the key."; exit 1
+          fi

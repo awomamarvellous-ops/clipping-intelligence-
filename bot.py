@@ -2,10 +2,12 @@
 website always see the same data and follow the same authorization rules."""
 import logging
 import secrets
+import threading
 import time
 from collections import deque
 
 import ui
+import obs
 import selfcheck
 from ratelimit import RateLimiter
 from service import ALLOWED_EXT, MAX_TRANSCRIPT_BYTES, ServiceError
@@ -16,11 +18,14 @@ log = logging.getLogger("bot")
 
 
 class Bot:
-    def __init__(self, svc, tg, web_url="", limiter=None):
+    def __init__(self, svc, tg, web_url="", limiter=None, admin_ids=None, allowed_emails=None):
         self.svc, self.tg = svc, tg
         self.web_url = web_url if ui.safe_url(web_url) else ""  # Telegram rejects other URL buttons
         self.limiter = limiter or RateLimiter()
         self.seen = deque(maxlen=500)  # Telegram can redeliver updates
+        self.admin_ids, self.allowed = set(admin_ids or ()), set(allowed_emails or ())
+        self.worker_stats = None       # set by main: callable returning the job runner's health
+        self._locks, self._locks_guard = {}, threading.Lock()
 
     # ---------- entry ----------
     def handle_update(self, u):
@@ -29,12 +34,21 @@ class Bot:
             if uid in self.seen:
                 return
             self.seen.append(uid)
+        obs.inc("telegram_updates")
         if "callback_query" in u:
             cq = u["callback_query"]
-            self._guard(cq.get("message", {}).get("chat", {}).get("id"), self.on_callback, cq, uid, (cq.get("from") or {}).get("id"))
+            tg_user = (cq.get("from") or {}).get("id")
+            with self._lock_for(tg_user):  # one update per user at a time: double-taps can't corrupt saved state
+                self._guard(cq.get("message", {}).get("chat", {}).get("id"), self.on_callback, cq, uid, tg_user)
         elif "message" in u:
             m = u["message"]
-            self._guard(m.get("chat", {}).get("id"), self.on_message, m, uid, (m.get("from") or {}).get("id"))
+            tg_user = (m.get("from") or {}).get("id")
+            with self._lock_for(tg_user):
+                self._guard(m.get("chat", {}).get("id"), self.on_message, m, uid, tg_user)
+
+    def _lock_for(self, tg_user):
+        with self._locks_guard:
+            return self._locks.setdefault(tg_user, threading.Lock())
 
     def _guard(self, chat_id, fn, arg, update_id=None, tg_user=None):
         try:
@@ -43,6 +57,7 @@ class Bot:
             self._safe_send(chat_id, *ui.error(str(exc)))
         except Exception as exc:
             ref = secrets.token_hex(3)
+            obs.inc("telegram_errors")
             log.exception("update failed ref=%s update_id=%s tg_user=%s handler=%s", ref, update_id, tg_user, fn.__name__)
             _, msg = selfcheck.describe_error(exc, ref)
             self._safe_send(chat_id, *ui.error(msg))
@@ -63,6 +78,14 @@ class Bot:
             except TelegramError:
                 pass
         self.tg.send(chat_id, text, kb)
+
+    def _approved(self, link):
+        """With an allowlist set, a linked chat only works while its web account's email is still on it."""
+        return not self.allowed or (link.get("email") or "").lower() in self.allowed
+
+    def _not_approved_text(self, link):
+        return ("Please re-link your account with /link so I can confirm your access." if not link.get("email")
+                else "This account isn’t approved for this app. Ask the owner to add your email.")
 
     @property
     def ai(self):
@@ -131,10 +154,16 @@ class Bot:
             return self._link(chat_id, tg_id, arg, m)
         if cmd == "help":
             return self.tg.send(chat_id, *ui.help_screen(self.ai))
+        if cmd == "whoami":
+            return self.tg.send(chat_id, *ui.whoami(tg_id))
+        if cmd == "status" and tg_id in self.admin_ids:
+            return self.tg.send(chat_id, *ui.status_screen(self.svc.ops_stats(), self.worker_stats() if self.worker_stats else None))
         link = self.svc.get_link(tg_id)
         if not link:
             return self.tg.send(chat_id, *ui.welcome(self.ai))
         user = link["user_id"]
+        if not self._approved(link):
+            return self.tg.send(chat_id, *ui.error(self._not_approved_text(link)))
 
         if cmd == "start" or cmd == "cancel":
             self._set(tg_id, link, **{"await": None, "pending_file": None})
@@ -271,6 +300,8 @@ class Bot:
         link = self.svc.get_link(tg_id)
         if not link:
             return self._show(chat_id, mid, ui.welcome(self.ai))
+        if not self._approved(link):
+            return self._show(chat_id, mid, ui.error(self._not_approved_text(link)))
         user, show = link["user_id"], (lambda screen: self._show(chat_id, mid, screen))
         cmd, _, rest = data.partition(":")
 
@@ -339,6 +370,23 @@ class Bot:
             return self.tg.send(chat_id, *ui.timestamps_message(c, self.svc.get_video(user, c["video_id"])))
         if cmd == "lib":
             return show(ui.library(self.svc.library(user), self._int(rest)))
+        if cmd == "ad" and tg_id in self.admin_ids:
+            return show(ui.status_screen(self.svc.ops_stats(), self.worker_stats() if self.worker_stats else None))
+        if cmd == "dp":
+            p = self.svc.get_project(user, rest)
+            return show(ui.confirm_delete_project(p, len(self.svc.list_project_videos(user, rest))))
+        if cmd == "dc":
+            p = self.svc.get_project(user, rest)
+            self.svc.delete_project(user, rest)
+            if link["state"].get("project") == rest:
+                self._set(tg_id, link, project=None)
+            return show(ui.deleted(f"Project “{short_name(p['name'])}” and its data."))
+        if cmd == "rv":
+            return show(ui.confirm_delete_video(self.svc.get_video(user, rest)))
+        if cmd == "rc":
+            v = self.svc.get_video(user, rest)
+            self.svc.delete_video(user, rest)
+            return show(ui.deleted(f"Reel “{short_name(ui.title_of(v))}” and your data for it."))
         if cmd == "au":
             prefs = {**link["prefs"], "auto": not link["prefs"].get("auto", True)}
             self.svc.set_prefs(tg_id, prefs)
@@ -432,6 +480,17 @@ def poll_forever(bot, stop):
             for u in bot.tg.get_updates(offset):
                 offset = u["update_id"] + 1
                 bot.handle_update(u)
+        except TelegramError as exc:
+            if "conflict" in str(exc).lower():  # a second copy of the server is polling this bot (e.g. during a deploy)
+                log.error("Another instance is polling this bot; waiting. (%s)", exc)
+                time.sleep(15)
+            else:
+                log.exception("polling error")
+                time.sleep(5)
         except Exception:
             log.exception("polling error")
             time.sleep(5)
+
+
+def short_name(s, n=40):
+    return ui.short(s, n)

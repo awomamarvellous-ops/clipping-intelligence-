@@ -148,7 +148,7 @@ class Config(unittest.TestCase):
 
     def test_telegram_warnings_and_webhook_rules(self):
         _, w = check_env({**self.good, "TELEGRAM_BOT_TOKEN": "t", "PUBLIC_URL": "http://x"})
-        self.assertEqual(len(w), 3)  # username, https, and "no GEMINI_API_KEY"
+        self.assertEqual(len(w), 4)  # username, https, no GEMINI_API_KEY, open registration
         p, _ = check_env({**self.good, "TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_MODE": "webhook"})
         self.assertTrue(any("webhook" in x for x in p))
         self.assertEqual(check_env({**self.good})[0], [])  # youtube key never required
@@ -159,10 +159,14 @@ class Config(unittest.TestCase):
                 if table == "telegram_links": raise RuntimeError('relation "telegram_links" does not exist')
                 if k.get("cols") == "channel_name,metadata_source": raise RuntimeError("column does not exist")
                 return super().select(table, *a, **k)
-        gaps = missing_tables(Broken())
+        db = Broken(); db.insert("schema_migrations", {"version": selfcheck.EXPECTED_SCHEMA})
+        gaps = missing_tables(db)
         self.assertIn("telegram_links (missing)", gaps)
         self.assertTrue(any(g.startswith("videos (missing columns") for g in gaps))
-        self.assertEqual(missing_tables(MemoryDB()), [])
+        ok = MemoryDB(); ok.insert("schema_migrations", {"version": selfcheck.EXPECTED_SCHEMA})
+        self.assertEqual(missing_tables(ok), [])
+        old = MemoryDB(); old.insert("schema_migrations", {"version": "0.4"})      # database behind the code
+        self.assertTrue(any("expects" in g for g in missing_tables(old)))
 
     def test_error_mapping(self):
         self.assertIn("migration_v02", friendly_db_error(RuntimeError('relation "x" does not exist')))
@@ -345,7 +349,7 @@ class MigrationFiles(unittest.TestCase):
         for line in read(".env.example").splitlines():
             if "=" in line and not line.startswith("#"):
                 k, v = line.strip().split("=", 1)
-                self.assertTrue(v in ("", "polling", "free", "0", "gemini-3.5-flash-lite"), line)  # safe defaults only
+                self.assertTrue(v in ("", "polling", "free", "0", "gemini-3.5-flash-lite", "text", "1"), line)  # safe defaults only
 
 
 if __name__ == "__main__":

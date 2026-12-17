@@ -9,14 +9,16 @@ import secrets
 import traceback
 
 TABLES = ["projects", "creators", "videos", "project_videos", "transcripts", "moments", "telegram_links",
-          "link_tokens", "llm_usage", "analysis_jobs", "analysis_results", "clip_recommendations", "editorial_decisions",
+          "link_tokens", "llm_usage", "schema_migrations", "analysis_jobs", "analysis_results", "clip_recommendations", "editorial_decisions",
           "compilations", "compilation_items"]
 # columns that migration_v02.sql added; a missing one makes inserts fail
-REQUIRED_COLUMNS = {"videos": "channel_name,metadata_source", "transcripts": "user_id,provenance", "clip_recommendations": "details"}
+EXPECTED_SCHEMA = "0.5"
+REQUIRED_COLUMNS = {"videos": "channel_name,metadata_source", "transcripts": "user_id,provenance", "clip_recommendations": "details",
+                    "analysis_jobs": "attempts,heartbeat_at,run_after", "telegram_links": "email", "link_tokens": "email"}
 
 
 CLEAN_KEYS = ["SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_SECRET_KEY", "SUPABASE_SERVICE_KEY", "YOUTUBE_API_KEY",
-              "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_MODEL", "GEMINI_TIER", "LLM_PROVIDER", "LLM_MONTHLY_BUDGET_USD", "TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_USERNAME", "TELEGRAM_WEBHOOK_SECRET", "PUBLIC_URL", "TELEGRAM_MODE"]
+              "ALLOWED_EMAILS", "ADMIN_EMAILS", "ADMIN_TELEGRAM_IDS", "METRICS_TOKEN", "LOG_FORMAT", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_MODEL", "GEMINI_TIER", "LLM_PROVIDER", "LLM_MONTHLY_BUDGET_USD", "TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_USERNAME", "TELEGRAM_WEBHOOK_SECRET", "PUBLIC_URL", "TELEGRAM_MODE"]
 
 
 def clean_env(env) -> None:
@@ -110,6 +112,22 @@ def check_env(env) -> tuple[list[str], list[str]]:
         warnings.append("GEMINI_TIER=paid but LLM_MONTHLY_BUDGET_USD is 0: paid AI calls will be refused.")
     if provider == "anthropic" and budget == 0:
         warnings.append("Anthropic is billed, but LLM_MONTHLY_BUDGET_USD is 0: those calls will be refused until you raise it.")
+    if not (env.get("ALLOWED_EMAILS") or "").strip():
+        warnings.append("OPEN REGISTRATION: ALLOWED_EMAILS is empty, so anyone who signs up can use your AI quota. Set "
+                        "ALLOWED_EMAILS=you@example.com (comma-separated) and/or turn off sign-ups in Supabase.")
+    for key in ("MAX_JOBS_PER_USER_PER_DAY", "MAX_ACTIVE_JOBS_PER_USER", "MAX_VIDEO_MINUTES", "MAX_PROJECTS_PER_USER",
+                "MAX_VIDEOS_PER_PROJECT", "STUCK_JOB_MINUTES", "MAX_JOB_ATTEMPTS"):
+        v = (env.get(key) or "").strip()
+        if v:
+            try:
+                if float(v) <= 0:
+                    raise ValueError
+            except ValueError:
+                problems.append(f"{key} must be a positive number.")
+    if (env.get("LOG_FORMAT") or "text").lower() not in ("text", "json"):
+        problems.append("LOG_FORMAT must be text or json.")
+    if (env.get("METRICS_TOKEN") or "") and len(env["METRICS_TOKEN"]) < 16:
+        problems.append("METRICS_TOKEN is too short (use 16+ random characters) or leave it empty to disable /metrics.")
     pub = (env.get("PUBLIC_URL") or "").strip()
     if pub and not pub.startswith("https://"):
         warnings.append("PUBLIC_URL isn't https://, so the bot will hide its 'Open dashboard' button (Telegram rejects it).")
@@ -137,6 +155,14 @@ def missing_tables(db) -> list[str]:
             db.select(t, limit=1, cols=cols)
         except Exception as exc:
             bad.append(f"{t} (permission denied)" if _is_permission(exc) else f"{t} (missing columns: {cols})")
+    if "schema_migrations (missing)" not in bad and not any(g.startswith("schema_migrations") for g in bad):
+        try:
+            rows = db.select("schema_migrations", order="version", desc=True, limit=1)
+            have = rows[0]["version"] if rows else "none"
+            if have != EXPECTED_SCHEMA:
+                bad.append(f"schema_migrations (database is at version {have}, code expects {EXPECTED_SCHEMA})")
+        except Exception:
+            pass
     return bad
 
 
@@ -151,8 +177,8 @@ def gap_advice(gaps) -> str:
     return " ".join(out)
 
 
-SETUP_MSG = ("The database isn't fully set up (a table or column is missing). In Supabase run migration_v02.sql "
-             "and then migration_v03.sql, then try again.")
+SETUP_MSG = ("The database isn't fully set up (a table, column or schema version is behind). In Supabase run the migrations "
+             "in order (migration_v02.sql to migration_v05.sql), then try again.")
 PERM_MSG = ("Your Supabase key is valid, but the database refuses it access to some tables. In Supabase run "
             "fix_permissions.sql, then restart the app. (Also make sure SUPABASE_SECRET_KEY is the secret key, not the anon key.)")
 KEY_MSG = ("The server can't write to the database. Its Supabase key looks wrong: SUPABASE_SECRET_KEY must be the "

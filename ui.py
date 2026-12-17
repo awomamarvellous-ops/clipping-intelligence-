@@ -206,7 +206,7 @@ def project(p, videos):
     t += f"\n🎥 {len(videos)} reels  ·  📝 {ready} with transcript"
     rows = [[B("🔗 Add videos", f"av:{p['id']}"), B(f"🎥 Reels ({len(videos)})", f"pv:{p['id']}:0")],
             [B(f"🎬 Analyse all ready ({ready})", f"aa:{p['id']}")] if ready else [],
-            [B("◀ Projects", "pl:0"), B("🏠 Home", "m")]]
+            [B("◀ Projects", "pl:0"), B("🗑 Delete", f"dp:{p['id']}"), B("🏠 Home", "m")]]
     return t, [r for r in rows if r]
 
 
@@ -245,6 +245,9 @@ def add_report(p, results, auto=0, ai=False):
     t += f"\n<b>{len(ok)}</b> added  ·  <b>{sum(1 for r in results if not r['ok'])}</b> rejected"
     if any(r["ok"] and not r.get("verified", True) for r in results):
         t += "\n<i>Unverified = I couldn’t confirm the title with YouTube, so I haven’t made anything up.</i>"
+    skipped = [r for r in results if r.get("skipped")]
+    if skipped:
+        t += f"\n\n⏸ <b>{len(skipped)}</b> not started: <i>{e(short(skipped[0]['skipped'], 140))}</i>"
     if auto:
         t += (f"\n\n🎙 <b>{auto}</b> queued: I’ll transcribe, find clips and message you when each one wraps. "
               "Nothing to upload.")
@@ -286,7 +289,7 @@ def video_card(v):
     else:
         rows.append([B("🎬 Analyse", f"an:{v['id']}")])
     rows.append([U("▶ Watch on YouTube", v["url"])])
-    rows.append(([B("◀ Reels", f"pv:{v['_pid']}:0")] if v.get("_pid") else []) + [B("🏠 Home", "m")])
+    rows.append(([B("◀ Reels", f"pv:{v['_pid']}:0")] if v.get("_pid") else []) + [B("🗑 Delete", f"rv:{v['id']}"), B("🏠 Home", "m")])
     return t, [r for r in rows if r]
 
 
@@ -530,3 +533,34 @@ def ai_check(lines):
         t += f"{'✅' if status.startswith('works') else '✖'} <b>{e(role)}</b> · <code>{e(label)}</code>\n   {e(short(status, 160))}\n"
     t += ("\n<i>This tests the text models. Video transcription is tested by sending a real public YouTube link.</i>")
     return t, [[B("🏠 Home", "m")]]
+
+
+def confirm_delete_project(p, n):
+    return (head(f"🗑 <b>DELETE PROJECT?</b>\n\n<b>{e(short(p['name'], 50))}</b>\n{n} reel{'s' if n != 1 else ''} and all your transcripts, "
+                 "cuts and decisions for reels that live only here will be erased. This can’t be undone."),
+            [[B("Yes, delete", f"dc:{p['id']}"), B("Keep it", f"p:{p['id']}")]])
+
+
+def confirm_delete_video(v):
+    return (head(f"🗑 <b>DELETE THIS REEL?</b>\n\n<b>{e(short(title_of(v), 60))}</b>\nIt is removed from all your projects, and your "
+                 "transcript, cuts and decisions for it are erased. This can’t be undone."),
+            [[B("Yes, delete", f"rc:{v['id']}"), B("Keep it", f"v:{v['id']}")]])
+
+
+def deleted(what):
+    return head(f"🗑 <b>DELETED</b>\n{e(what)}"), [[B("🎞 Projects", "pl:0"), B("🏠 Home", "m")]]
+
+
+def whoami(tg_id):
+    return head(f"🪪 <b>YOUR TELEGRAM ID</b>\n<code>{int(tg_id)}</code>\n<i>Put this in ADMIN_TELEGRAM_IDS to unlock /status.</i>"), [[B("🏠 Home", "m")]]
+
+
+def status_screen(stats, worker=None):
+    js = stats["jobs_by_status"]
+    t = head("🛠 <b>STATUS</b> · <i>operator view</i>\n")
+    t += "Jobs: " + (" · ".join(f"{k} {v}" for k, v in sorted(js.items())) or "none") + "\n"
+    t += f"Oldest queued: <b>{stats['oldest_queued_seconds']}s</b>\nLast 24h: ✅ {stats['completed_24h']}  ✖ {stats['failed_24h']}\n"
+    t += f"AI spend this month: <b>${stats['month_spend_usd']:.2f}</b>\n"
+    if worker:
+        t += f"Worker: {'alive' if worker.get('alive') else '<b>DEAD</b>'} ({worker.get('workers', 0)} thread(s))\n"
+    return t, [[B("🔄 Refresh", "ad"), B("🏠 Home", "m")]]

@@ -72,7 +72,8 @@ class PermissionVersusMissing(unittest.TestCase):
                 if table in old:
                     raise RuntimeError("{'message': 'permission denied for table %s', 'code': '42501'} 403 Forbidden" % table)
                 return super().select(table, *a, **k)
-        return DB()
+        db = DB(); db.insert("schema_migrations", {"version": selfcheck.EXPECTED_SCHEMA})
+        return db
 
     def test_403_is_reported_as_permission_not_missing(self):
         gaps = missing_tables(self.forbidden_db())
